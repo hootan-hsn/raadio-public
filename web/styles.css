@@ -1761,10 +1761,6 @@ body.dark-mode .an-tile { --an-mark: #f27fa4; --an-mark-2: #6b655b; --an-grid: r
 .an-tr .an-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; overflow: hidden; }
 .an-num { font: 700 0.78rem var(--digit); text-align: right; }
 .an-now-pill { font: 700 0.56rem/1 var(--digit); font-style: normal; padding: 3px 5px; border-radius: 6px; background: var(--flamingo); color: #fff; }
-.an-legend { list-style: none; margin: 0 0 6px; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; }
-.an-legend li { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 6px; font: 500 0.76rem var(--ui); }
-.an-legend i { width: 8px; height: 8px; border-radius: 50%; }
-.an-legend b { font: 700 0.74rem var(--digit); }
 @media (prefers-reduced-motion: reduce) { .an-live-dot { animation: none; } }
 
 /* ---------- Analytics tiles: one consistent layout ----------
@@ -3031,7 +3027,7 @@ body.dark-mode .studio {
   box-shadow: 1px 1px 3px rgba(78, 68, 56, 0.06); font: 600 0.82rem/1.3 var(--ui);
 }
 .studio .an-table { gap: 6px; }
-.studio .an-tr--head, .studio .an-list .an-list-head { padding: 0 12px 2px; background: none; box-shadow: none; font: 900 0.6rem/1.2 var(--ui); letter-spacing: 0.08em; text-transform: uppercase; color: var(--st-muted); opacity: 1; }
+.studio .an-tr--head { padding: 0 12px 2px; background: none; box-shadow: none; font: 900 0.6rem/1.2 var(--ui); letter-spacing: 0.08em; text-transform: uppercase; color: var(--st-muted); opacity: 1; }
 .studio .an-list b, .studio .an-num { font: 900 0.82rem var(--digit); font-variant-numeric: tabular-nums; }
 .studio .an-share i { height: 6px; border-radius: 3px; background: var(--st-ochre); }
 .studio .an-share small { margin-top: 4px; font: 700 0.64rem/1 var(--ui); }
@@ -3042,7 +3038,7 @@ body.dark-mode .studio {
   .studio .an-tile.is-open .an-face { padding: 16px 14px; }
   .studio .an-tile.is-open .an-more { padding: 10px 8px; border-radius: 16px; }
   .studio .an-list li, .studio .an-tr { padding: 8px 9px; border-radius: 12px; font-size: 0.78rem; }
-  .studio .an-tr--head, .studio .an-list .an-list-head { padding: 0 9px 2px; font-size: 0.5rem; letter-spacing: 0.03em; }
+  .studio .an-tr--head { padding: 0 9px 2px; font-size: 0.5rem; letter-spacing: 0.03em; }
   .studio .an-tr { gap: 6px; }
   .studio .an-tr .an-name { gap: 4px; }
 }
@@ -3442,8 +3438,6 @@ body.dark-mode .st-bar .studio-tab[aria-selected="true"] { box-shadow: var(--st-
 .gp .gp-paper { fill: #fbf8f3; stroke: #8a8174; stroke-width: 0.7; }
 .gp .gp-sky { fill: none; stroke: #b8894b; stroke-width: 1.4; stroke-linecap: round; stroke-dasharray: 1 3.2; }
 .gp .gp-script { font: italic 700 11px var(--serif); fill: #b8894b; }
-.gp .gp-tg { fill: #e4dfd5; stroke: #8a8174; stroke-width: 0.8; }
-.gp .gp-tgplane { fill: #6f675c; }
 .gp .gp-mic { fill: #d9d2c5; stroke: #6f675c; stroke-width: 0.9; }
 .gp .gp-fl { --fl-line: rgba(160, 112, 52, 0.9); }
 
@@ -3493,7 +3487,6 @@ body.dark-mode .st-bar .studio-tab[aria-selected="true"] { box-shadow: var(--st-
 .gp .gpk-stand { animation: gp-stand var(--d) step-end infinite; }
 .gp .gpk-fly-out { animation: gp-fly-out var(--d) ease-in infinite; }
 .gp .gpk-sky { stroke-dashoffset: 0; animation: gp-sky var(--d) linear infinite; }
-.gp .gpk-plane { animation: gp-plane var(--d) ease-in-out infinite; }
 .gp .gpk-door { animation: gp-door var(--d) ease-in-out infinite; }
 .gp .gpk-mic { animation: gp-mic var(--d) ease-out infinite; }
 .gp.is-paused *, .gp.is-paused *::before, .gp.is-paused *::after { animation-play-state: paused !important; }
@@ -3528,13 +3521,6 @@ body.dark-mode .st-bar .studio-tab[aria-selected="true"] { box-shadow: var(--st-
 @keyframes gp-stand { 0% { opacity: 0; } 26% { opacity: 1; } 62% { opacity: 0; } }
 @keyframes gp-fly-out { 0%, 61% { opacity: 0; transform: translate(0, 0); } 62% { opacity: 1; transform: translate(0, 0); } 84% { opacity: 1; transform: translate(70px, -52px); } 90%, 100% { opacity: 0; transform: translate(84px, -60px); } }
 @keyframes gp-sky { 0%, 74% { opacity: 0; } 76% { opacity: 1; } 96% { opacity: 1; } 100% { opacity: 0; } }
-@keyframes gp-plane {
-  0%, 6% { opacity: 0; transform: translate(0, 0) rotate(0); }
-  10% { opacity: 1; }
-  28% { transform: translate(40px, -36px) rotate(-12deg); }
-  46% { opacity: 1; transform: translate(94px, -4px) rotate(18deg); }
-  52%, 100% { opacity: 0; transform: translate(100px, 0) rotate(18deg) scale(0.5); }
-}
 @keyframes gp-door { 0%, 18% { transform: scaleX(1); } 30%, 86% { transform: scaleX(-0.2); } 96%, 100% { transform: scaleX(1); } }
 @keyframes gp-mic { 0%, 30% { opacity: 0; transform: translateY(14px); } 44%, 86% { opacity: 1; transform: translateY(0); } 96%, 100% { opacity: 0; transform: translateY(14px); } }
 
