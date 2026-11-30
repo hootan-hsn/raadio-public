@@ -1,9 +1,11 @@
 /* =====================================================================
-   Raadio front end
+   Raadio front end, built from player/*.js by tools/build-player.py:
+   edit those files, not this one, then run the tool and commit both.
    - Gapless two-element player that keeps playing with the screen off
    - Hardware / headset buttons through the Media Session API
    - Lite mode for old Android (real version read via UA Client Hints)
    - Studio: login, upload, recording and a shared calendar (controller /api/...)
+   What's in each part: player/README.md
    ===================================================================== */
 (function () {
   "use strict";
@@ -817,7 +819,6 @@
     })();
     var mseWorked = false;
     var MSE_NEED = 1.5;              // seconds in hand a skip lands with (Safari plays on with less)
-    var MSE_COMFY = 5;               // ...and how much it builds back up to afterwards (see the watchdog)
     // When the connection breaks (a tunnel, a lift, a phone between masts) the music plays on
     // from what's in hand while the feed quietly connects again. Icecast hands every new
     // listener its burst (~28 s of Opus, deploy/icecast), and passes the encoder's Ogg pages
@@ -1056,6 +1057,9 @@
       if (el === cur) return;
       var warmed = warmEl === el && n === 0 && Date.now() - warmAt < 4000 && !!el.getAttribute("src");
       warmEl = null; clearTimeout(warmTimer);
+      // (stop and play again quickly: an older try on this same element may still answer
+      // later; it must leave the element alone, it belongs to this try now)
+      el._try = my;
       if (!warmed) {
         release(el);
         el.preload = "auto";
@@ -1079,12 +1083,13 @@
       function cleanup() { clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
         if (settled) return; settled = true; cleanup();
-        if (my !== gen) { release(el); return; }
+        if (my !== gen) { if (el._try === my) release(el); return; }
         ready(my, el, reason);
       }
       function bad() { fail("error"); }
       function fail(why) {
-        if (settled) return; settled = true; cleanup(); release(el);
+        if (settled) return; settled = true; cleanup();
+        if (el._try === my) release(el);
         if (my !== gen || !wanted) return;
         // The Saver stream isn't on this server (yet): use HQ instead of failing
         if (lite() && !liteWorked && n + 1 >= 3) {
@@ -1539,8 +1544,6 @@
       warm: warm,
       skip: function () { if (wanted && !CONFIG.CONTINUOUS_STREAM) connect("skip"); },
       rush: rush,
-      // seconds that must be buffered here for the music to flow without stalling
-      safeLag: function () { return safeLag(cur); },
       // what the server said about its streams (see srv), and its clock against ours (see
       // clockSample)
       server: function (d, tSend, tRecv) {
@@ -1568,8 +1571,6 @@
       mute: function (on) { try { cur.muted = !!on || (ducked && !canFade); } catch (e) { /* ignore */ } },
       swell: function (ms) { if (audible(cur) && !ducked) rampVol(cur, Math.min(cur.volume, 0.15), 1, ms); },
       skipDuck: skipDuck,
-      ducked: function () { return ducked; },
-      duck: function (level, ms) { if (audible(cur)) rampVol(cur, cur.volume, level, ms); },
       quality: function () { return quality; },
       autoSaver: function () { return weak.low; },
       // Switch quality; while playing, the new stream crossfades in over the old one
@@ -1850,20 +1851,8 @@
       start(1, songNext || (songNow ? songNow + " next" : null));
       engine.mute(true);                     // the old song's tail is gone right away
       clearTimeout(mergeTimer);
-      // a fallback, in case the new song's start time never arrives (lockIn sets the real one)
+      // (landing on it after `sec`)
       mergeTimer = setTimeout(function () { mergeTimer = 0; merge(1300); }, Math.max(0.6, sec) * 1000);
-    }
-    // the vote didn't skip after all: straight back to the song
-    function cancelSkip() {
-      if (!mergeTimer) return;
-      clearTimeout(mergeTimer); mergeTimer = 0;
-      merge(500);
-    }
-    // the new song reaches this speaker in `sec` seconds: land on it then
-    function lockIn(sec) {
-      if (!mergeTimer) return;
-      clearTimeout(mergeTimer);
-      mergeTimer = setTimeout(function () { mergeTimer = 0; merge(1300); }, Math.max(0, sec) * 1000);
     }
 
     // the music stops reaching us for a moment (slow or dropped connection): tune around
@@ -1878,7 +1867,7 @@
     document.addEventListener("visibilitychange", function () {
       if (document.hidden && ctx && !on && !nodes) { try { ctx.suspend(); } catch (e) { /* ignore */ } }
     });
-    return { start: start, merge: merge, stop: stop, skip: skip, lockIn: lockIn, cancelSkip: cancelSkip,
+    return { start: start, stop: stop, skip: skip,
              // which song is playing and which comes next (from /now-playing), to tune to
              songs: function (now, next) { songNow = now || null; songNext = next || null; },
              quiet: function (on) { quiet = !!on; if (on) { clearTimeout(mergeTimer); mergeTimer = 0; stop(); } } };
@@ -2321,9 +2310,7 @@
     return {
       ateClick: function () { var a = ate; ate = false; return a; },
       isOn: function () { return on; },
-      pieces: list,
-      playTape: playTape,
-      stopTape: stopTape
+      pieces: list
     };
   })();
 
@@ -3046,8 +3033,8 @@
       "Message to the chat": "پیام به گفتگو", "Month": "ماه", "Most downloaded": "بیشترین دانلود", "Most played": "بیشترین پخش",
       "Most dislikes": "بیشترین نپسندیدن", "A–Z": "الفبا", "Every song starts at 0. Dislikes move it down, likes up; blocked is off the air until changed by hand. A star (many likes, pinned or newly posted, or the ★ button) plays most for two weeks, then it's tier 1.":
         "هر آهنگ از رده‌ی ۰ شروع می‌کند. نپسندیدن پایینش می‌برد و پسندیدن بالا؛ مسدود تا تغییر دستی پخش نمی‌شود. ستاره (پسندِ زیاد، سنجاق یا تازه در کانال، یا دکمه‌ی ★) دو هفته بیشترین پخش را دارد و بعد رده‌ی ۱ می‌شود.", "Most skipped": "بیشترین رد شده", "My studio": "استودیوی من", "New note": "یادداشت تازه",
-      "Not now": "الان نه", "Notes with these words (or ones starting with them) can't be sent. Tap a word to allow it again.":
-        "یادداشت‌هایی که این کلمه‌ها (یا کلمه‌هایی که با آن‌ها شروع می‌شوند) را دارند فرستاده نمی‌شوند. برای آزاد کردن، روی کلمه بزنید.",
+      "Not now": "الان نه", "Notes with these words can't be sent, nor with a Persian word that starts with one of them. Tap a word to allow it again.":
+        "یادداشت‌هایی که این کلمه‌ها (یا کلمه‌ای فارسی که با یکی از آن‌ها شروع شود) را دارند فرستاده نمی‌شوند. برای آزاد کردن، روی کلمه بزنید.",
       "Now playing on air": "در حال پخش", "Off air": "خاموش", "On air": "روی آنتن", "Online": "آنلاین", "Play": "پخش",
       "Play now": "همین حالا پخش کن", "Play the queue": "پخش صف", "Realtime": "لحظه‌ای", "Rec": "ضبط", "Record": "ضبط",
       "Record or upload something, then put it on air at a set time.": "چیزی ضبط یا بارگذاری کنید، بعد آن را برای ساعت مشخصی روی آنتن بگذارید.",
@@ -3056,10 +3043,8 @@
       "Stop": "توقف", "Stream name": "نام برنامه", "Studio": "استودیو", "Studio Dashboard": "داشبورد استودیو", "Studio Schedule": "برنامه‌ی استودیو",
       "Talk": "صحبت", "Talk to everyone listening, play songs in the show and answer the chat.": "با همه‌ی شنونده‌ها صحبت کنید، در برنامه آهنگ پخش کنید و به گفتگو جواب دهید.",
       "Talk to everyone listening, right now, and chat with them": "همین حالا با همه‌ی شنونده‌ها صحبت و گفتگو کنید",
-      "The music fades out and everyone hears your microphone. A chat opens for all listeners and is deleted when you end. The radio on this device goes quiet while you're live, so your mic doesn't pick it up. You can play songs during the show: your mic goes off while one plays, unless you press Talk.":
-        "موسیقی آرام قطع می‌شود و همه صدای میکروفون شما را می‌شنوند. گفتگویی برای همه‌ی شنونده‌ها باز می‌شود و وقتی تمام کنید پاک می‌شود. رادیوی این دستگاه در زمان پخش زنده ساکت می‌شود تا میکروفون آن را نگیرد. در برنامه می‌توانید آهنگ پخش کنید: وقتی آهنگی پخش می‌شود میکروفون خاموش است، مگر این‌که «صحبت» را بزنید.",
       "This week vs last": "این هفته در برابر هفته‌ی قبل",
-      "Time range": "بازه‌ی زمانی", "Typical week": "یک هفته‌ی معمول", "Upload": "بارگذاری", "Use your microphone": "از میکروفون خود استفاده کنید",
+      "Time range": "بازه‌ی زمانی", "Upload": "بارگذاری", "Use your microphone": "از میکروفون خود استفاده کنید",
       "Week": "هفته", "Busiest times": "شلوغ‌ترین زمان‌ها",
       "Dislikes": "نپسندیدن‌ها", "Liked songs": "آهنگ‌های پسندیده", "Play or pause the radio": "پخش یا توقف رادیو", "likes": "پسند", "Songs in each tier": "آهنگ‌ها در هر رده", "average": "میانگین", "votes": "رأی", "notes": "یادداشت",
       // the server status log, empty lists and states
@@ -3091,7 +3076,10 @@
       "This device can't make a high-quality recording; the on-air version will still be saved": "این دستگاه نمی‌تواند ضبط باکیفیت بسازد؛ نسخه‌ی پخش‌شده ذخیره می‌شود",
       "High quality": "کیفیت بالا", "On-air version": "نسخه‌ی پخش‌شده", "Mixing the high-quality file…": "در حال ساخت فایل باکیفیت…",
       "You're live": "شما زنده هستید", "Your mic is off while the song plays.": "تا آهنگ پخش می‌شود میکروفون شما خاموش است.",
-      "downloads": "دانلود", "made by Hootan": "ساخته‌ی هوتن", "plays": "پخش", "dislikes": "نپسندیدن", "skipped": "رد شده", "tuning": "شنونده"
+      "downloads": "دانلود", "made by Hootan": "ساخته‌ی هوتن", "plays": "پخش", "dislikes": "نپسندیدن", "skipped": "رد شده", "tuning": "شنونده",
+      "Est. frequency Raadio": "فرکانس ثابت رادیو",
+      "How long they listen": "چقدر گوش می‌دهند",
+      "median": "میانه",
     };
     var PATTERNS = [[/^Signed in as (.+)$/, "واردشده با نام $1"], [/^Connected via (.+)$/, "وصل از طریق $1"],
       [/^Switched to (.+)$/, "تغییر به $1"], [/^Reconnecting \((.+)\)$/, "اتصال دوباره ($1)"], [/^Lite mode on \((.+)\)$/, "حالت سبک روشن شد ($1)"],
@@ -3230,7 +3218,6 @@
     }
     var HEART = '<path d="M0 2 C0 -2 5 -2 5 1 C5 -2 10 -2 10 2 C10 6 5 8 5 10 C5 8 0 6 0 2Z" class="gp-heart"/>';
     var VOTE = '<circle r="6" class="gp-vote"/><use href="#i-dislike" x="-3.6" y="-3.6" width="7.2" height="7.2" class="gp-thumb"/>';
-    var NOTE = '<g transform="translate(0 0)"><path d="M0 8 V0 L6 -2 V6"/><circle cx="-1.6" cy="8" r="1.8" class="gp-inkfill"/><circle cx="4.4" cy="6" r="1.8" class="gp-inkfill"/></g>';
     var WIFI = '<path d="M0 6 Q8 -2 16 6" class="gp-line"/><path d="M3.5 9 Q8 5 12.5 9" class="gp-line"/><circle cx="8" cy="12" r="1.3" class="gp-inkfill"/>';
     function clips() {
       return [
@@ -3921,14 +3908,10 @@
     });
   }
 
-  // Live title from the backend; a new track id also frees the vote button
-  /* ---------------- Save the song on air ----------------
-     Shown while a song (not a studio show) is playing. The server converts it to
-     AAC in .m4a (plays everywhere, ~1 MB a minute) tagged with artist, title and air date. */
-  // The thumbs-up (where "save the song" used to be): the reverse of a skip vote. It takes
-  // back one vote waiting to skip the song, and makes the song come round more often.
-  // (name kept: the now-playing code calls saveSong.update)
-  var saveSong = (function () {
+  /* ---------------- Like (the thumbs-up key) ----------------
+     The reverse of a dislike: it takes back one vote waiting to skip the song, and makes
+     the song come round more often (see rank.py). A listener's like counts once a day. */
+  var likeKey = (function () {
     var btn = $("save-btn"), track = null, busy = false, likedId = null;
     function update(d) {
       var ok = d && typeof d.id === "number" && !d.show;
@@ -3961,23 +3944,27 @@
     return { update: update };
   })();
 
+  // Live title from the backend; a new track id also frees the vote button
   function setupNowPlaying() {
     if (!CONFIG.NOW_PLAYING_PATH) return;
-    var lastId = null, lastTitle = "", lastLive = "", failedOnce = false;
+    var lastId = null, shownId = null, lastTitle = "", lastLive = "", failedOnce = false;
     var pendingId = null, pendingTimer = 0;
     function show(d) {
       if (d.id != null && d.id !== lastId) {
         if (lastId !== null) resetVote();
         lastId = d.id; heardSongId = d.id;
       }
-      saveSong.update(d);
+      likeKey.update(d);
       var liveNow = d.live && d.live.host ? d.live.host : "";
-      if ((d.title && d.title !== lastTitle) || liveNow !== lastLive) {
-        lastTitle = d.title || lastTitle;
+      // (a new song always replaces the old one's name, even when it came without one)
+      var newSong = d.id != null && d.id !== shownId;
+      if (newSong || (d.title && d.title !== lastTitle) || liveNow !== lastLive) {
+        if (d.id != null) shownId = d.id;
+        lastTitle = d.title || (newSong ? "Unnamed Track" : lastTitle);
         lastLive = liveNow;
         setText(ui.songName, lastTitle);
         setText(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
-        updateMeta(d.title, d.artist || "Raadio", !!d.show);
+        updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
     // (waiting: the reply comes when something changes, see watch; its round trip says nothing
@@ -4120,13 +4107,18 @@
       w = Math.max(1, Math.round(cw * dpr));
       h = Math.max(1, Math.round(ch * dpr));
       c.width = w; c.height = h;
+      // (the times' type: set once here, where resizing the canvas has just cleared it, and
+      // not in every frame's draw, where parsing the font cost more than the bars)
+      ctx.font = "700 " + (10.5 * dpr) + "px Mulish, system-ui, sans-serif";
+      ctx.textBaseline = "middle";
       draw(performance.now());
     }
+    // (Mulish arriving after the first size: set the type again, or the times keep the fallback)
+    if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener("loadingdone", function () { size(); });
     // Each song's map (vibe.py on the server): bass / mid / high, 10 frames a second.
     // The previous song's map is kept for the few seconds its tail still plays here.
     var vibes = [];                         // [{ data, fps, start, offset }] newest first
     function setVibe(v) { vibes.unshift(v); if (vibes.length > 2) vibes.length = 2; }
-    function clearVibe() { vibes.length = 0; }
 
     function peaksFor(v, n) {
       if (v.peaks && v.peaks.length === n) return v.peaks;
@@ -4178,8 +4170,6 @@
       var cur = live ? current() : null;
       function edgeAt(x) { return Math.min(1, Math.max(0, Math.min(x - L, R - x - bw) / fade)); }
       function times(a, b) {
-        ctx.font = "700 " + (10.5 * dpr) + "px Mulish, system-ui, sans-serif";
-        ctx.textBaseline = "middle";
         ctx.fillStyle = colOn; ctx.textAlign = "left";
         ctx.fillText(a, 2 * dpr, h / 2);
         ctx.fillStyle = colBase; ctx.textAlign = "right";
@@ -4271,10 +4261,8 @@
 
     return {
       init: size,
-      barsAt: barsAt,
       seenAt: seenAt,
       setVibe: setVibe,
-      clearVibe: clearVibe,
       setLive: function (on) { if (on === live) return; live = on; if (!on) draw(0); kick(); },
       // the radio side turned away / back: no drawing while nobody can see it
       setShown: function (on) { shown = on; if (on) { size(); kick(); } },
@@ -4464,7 +4452,7 @@
         var w = host.clientWidth, h = host.clientHeight;
         if (!w || !h) return;
         var dpr = Math.min(window.devicePixelRatio || 1, 2);
-        p.w = w; p.h = h;
+        p.w = w; p.h = h; geo = null;          // (measured again for the next frame)
         renderer.setPixelRatio(dpr);
         renderer.setSize(w, h, false);
         uniforms.uSize.value.set(w, h);
@@ -4505,6 +4493,24 @@
       return easeInOut(u);
     }
 
+    // Where the light falls, measured. Asking where things are on the page in every frame (40
+    // a second) made the browser stop and work the layout out each time. The card only floats
+    // up and down as a whole, so the distances between the logo's shine and each glass panel
+    // hold still: they're measured twice a second (every frame while the card turns over, at
+    // once after a resize) and reused in between. The well's colour comes along (it changes
+    // with the theme).
+    var geo = null, geoAt = 0;
+    function measure() {
+      // One light for the whole card: take it from the logo's shine and carry the same
+      // slanted line (the CSS 115deg beam leans 25deg) down to each glass panel
+      if (!shineEl || !shineEl.isConnected) shineEl = [].slice.call(document.querySelectorAll(".face--front rect.np-shine")).pop() || null;
+      var card = document.querySelector(".face--front"), hosts = new Map();
+      panels.forEach(function (p) { if (p.visible && p.w) hosts.set(p, p.host.getBoundingClientRect()); });
+      return { card: card && card.getBoundingClientRect(), shine: shineEl && shineEl.getBoundingClientRect(),
+               hosts: hosts, well: cssColor("--well", [0.87, 0.85, 0.81]) };
+    }
+    window.addEventListener("resize", function () { geo = null; });
+
     function frame(t) {
       raf = 0;
       if (!running || document.hidden) return;
@@ -4523,21 +4529,17 @@
             return make(T3, p.host, p.opts) || p;
           });
         }
-        var card = document.querySelector(".face--front");
         // the radio floating down for skywriting moves under the room's light: the beam
         // slides across the glass and its angle changes (see sky())
         var drop = cardDrop();
-        var cb = card && card.getBoundingClientRect();
         var e = beamPhase(), dark = document.body.classList.contains("dark-mode") ? 1 : 0;
-        // One light for the whole card: take it from the logo's shine and carry the same
-        // slanted line (the CSS 115deg beam leans 25deg) down to each glass panel
-        if (!shineEl || !shineEl.isConnected) shineEl = [].slice.call(document.querySelectorAll(".face--front rect.np-shine")).pop() || null;
-        var sb = shineEl && shineEl.getBoundingClientRect();
-        var useShine = sb && sb.width > 0;
-        var well = cssColor("--well", [0.87, 0.85, 0.81]);
+        if (!geo || turning || t - geoAt > 500) { geo = measure(); geoAt = t; }
+        var cb = geo.card, sb = geo.shine, useShine = sb && sb.width > 0, well = geo.well;
         panels.forEach(function (p) {
           if (!p.visible || !p.w) return;
-          var hb = p.host.getBoundingClientRect(), k = hb.width / p.w || 1;
+          var hb = geo.hosts.get(p);
+          if (!hb) return;
+          var k = hb.width / p.w || 1;
           var beamX;
           if (useShine) {
             var sx = (sb.left + sb.right) / 2, sy = (sb.top + sb.bottom) / 2;
@@ -4584,8 +4586,7 @@
     return {
       init: init,
       // the radio side turned away / back
-      setShown: function (on) { if (on) start(); else stop(); },
-      resize: function () { panels.forEach(function (p) { p.size(); }); }
+      setShown: function (on) { if (on) start(); else stop(); }
     };
   })();
 
@@ -7951,8 +7952,7 @@
     Array.prototype.forEach.call(document.querySelectorAll(".guide-lowpoly"), function (g) {
       try { g.innerHTML = net("flyWing", "ga-flap") + net("fly") + tip("fly") + eye(EYE.fly); } catch (e) { /* old browsers: no sketch */ }
     });
-    return { svgFlying: svgFlying, svgStanding: svgStanding, svgSide: svgSide, act: act, tipOf: tipOf, tipFor: tipFor, frontFor: frontFor, atlas: atlas, colors: colors,
-             dev: { POSE: POSE, ACTS: ACTS } };     // (dev: for the page tests, which try out poses)
+    return { svgFlying: svgFlying, svgStanding: svgStanding, svgSide: svgSide, act: act, tipOf: tipOf, tipFor: tipFor, frontFor: frontFor, atlas: atlas, colors: colors };
   })();
 
   /* ---------------- Flamingos on the page ----------------
@@ -8922,7 +8922,7 @@
     // the server says whether the sky has room for another note (seven waiting at most):
     // while it's full, no flamingos come round to be caught
     function setOpen(on) { skyOpen = on !== false; if (!skyOpen) leaveAll(); }
-    return { sky: sky, visit: visit, setOpen: setOpen, art: flamingoArt, floatBy: floatBy, away: leaveAll };
+    return { sky: sky, setOpen: setOpen, art: flamingoArt, away: leaveAll };
   })();
   window.raadioFlamingos = flamingos;      // (lets the page tests call a visit right away)
   window.raadioSfx = sfx;                  // (and play the sound effects on their own)
@@ -9809,7 +9809,6 @@
       try { fetch(base() + "/api/live/" + encodeURIComponent(me.id) + "/leave", { method: "POST", headers: { Authorization: authH(), "Content-Type": "application/json" }, body: JSON.stringify({ p: me.p }), keepalive: true }); } catch (e) { /* ignore */ }
     });
     return {
-      watching: function () { return flipped && (panel.dataset.state === "live" || panel.dataset.state === "watch"); },
       opened: function () {
         if (!session) return;
         liveTakes.resume();
@@ -9823,8 +9822,7 @@
             offerJoin();
           } else if (panel.dataset.state !== "ready") state("off");
         }).catch(function () { /* ignore */ });
-      },
-      isLive: function () { return !!me; }
+      }
     };
   })();
 
@@ -9948,7 +9946,7 @@
     if (amount <= 0.001) {
       setInterval(noteListening, 30000);
       engine.on("state", noteListening);
-      return { amount: function () { return 0; } };
+      return;
     }
     var card = document.querySelector(".face--front");
     var layer = document.createElement("div");
@@ -10180,7 +10178,6 @@
         setTimeout(function () { layer.remove(); }, 4000);
       }
     }, 1000);
-    return { amount: function () { return amount; }, rebuild: build };
   })();
 
   // The 3D glass, background and keys are decoration (three.js, ~170 KB). A slow or metered

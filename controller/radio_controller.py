@@ -27,7 +27,7 @@ from array import array
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pyrogram import Client, enums
 
@@ -382,7 +382,7 @@ def record_result(msg_id, skipped, weight=1.0, who=()):
             add = rank.DISLIKE * weight * (new / len(who) if who else 1.0)
         else:
             add = rank.FINISH
-        st = rank.step(_state(row), add, played=True, voters=rank.voters(conn, msg_id))
+        st = rank.step(_state(row), add, played=True, voters=rank.voters(conn, msg_id), likers=rank.likers(conn, msg_id))
         _write_rank(conn, msg_id, st)
         if skipped:
             conn.execute("UPDATE track_stats SET skip_count = skip_count + 1 WHERE telegram_msg_id = ?", (msg_id,))
@@ -883,25 +883,19 @@ app.include_router(build_live_router(LIVE, current_user, get_client_ip, STUDIO.u
 
 
 # =====================================================================
-# SAVE THE SONG ON AIR (listeners)
-# The last few downloaded songs are kept for a while instead of deleted at once,
-# so a listener can save the one playing (or the one that just ended).
-# Converted once per song to AAC in .m4a (plays everywhere, ~1 MB a minute),
-# tagged with artist, title and when it aired.
+# THE LAST FEW SONGS ON DISK
+# The last few downloaded songs are kept for a while instead of deleted at once, and
+# anything left behind (a restart, a crash, a song fetched but never played) is cleared.
 # =====================================================================
 KEEP_RECENT = 3                    # songs kept on disk after they start
-SAVE_BITRATE = "128k"              # AAC stereo: ~0.96 MB per minute
-SAVES_PER_HOUR = 20                # per listener IP
 CACHE_DIR = DATA_DIR / "cache"
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 recent_tracks = {}                 # msg_id -> {path, title, artist, started}
-save_lock = asyncio.Lock()         # one conversion at a time, the stream comes first
-save_hits = {}                     # ip -> [timestamps]
 
 
 def clear_leftovers(older_than=0.0):
-    """Delete song files nothing refers to: downloads and prepared saves left behind by a
-    restart, a crash or a track that was fetched but never played. Studio files live
+    """Delete song files nothing refers to: downloads (and .m4a copies from before) left
+    behind by a restart, a crash or a track that was fetched but never played. Studio files live
     elsewhere (data/studio) and are never touched here."""
     keep = {os.path.realpath(r["path"]) for r in recent_tracks.values()}
     keep |= {os.path.realpath(CACHE_DIR / f"{i}.m4a") for i in recent_tracks}
@@ -952,64 +946,6 @@ def keep_recent(msg_id, path, title, artist):
                 print(f"Failed to clear temp file: {e}")
 
 
-def track_for_save(track_id):
-    if track_id == current_track_id and current_heard_path and not current_is_show:
-        return {"path": current_heard_path, "title": current_track_title,
-                "artist": current_track_artist, "started": current_track_started}
-    return recent_tracks.get(track_id)
-
-
-@app.get("/api/track/{track_id}.m4a")
-async def save_track(track_id: int, request: Request):
-    info = track_for_save(track_id)
-    if not info or not os.path.exists(info["path"]):
-        raise HTTPException(404, "That song isn't available to save any more")
-
-    ip = get_client_ip(request)
-    now = time.time()
-    hits = [h for h in save_hits.get(ip, []) if now - h < 3600]
-    if len(hits) >= SAVES_PER_HOUR:
-        raise HTTPException(429, "That's a lot of saves. Try again in a while.")
-    save_hits[ip] = hits + [now]
-
-    out = CACHE_DIR / f"{track_id}.m4a"
-    async with save_lock:
-        if not out.exists():
-            aired = datetime.fromtimestamp(info["started"], UTC)
-            tmp = CACHE_DIR / f"{track_id}.part.m4a"
-            proc = await asyncio.create_subprocess_exec(
-                "nice", "-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", info["path"], "-vn", "-map_metadata", "-1", "-ac", "2",
-                "-c:a", "aac", "-b:a", SAVE_BITRATE, "-movflags", "+faststart",
-                "-metadata", f"title={info['title']}",
-                "-metadata", f"artist={info['artist']}",
-                "-metadata", f"date={aired:%Y-%m-%d}",
-                "-metadata", f"comment=Aired on Raadio {aired:%Y-%m-%d %H:%M} UTC",
-                str(tmp),
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            )
-            try:
-                _, err = await asyncio.wait_for(proc.communicate(), 120)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
-                raise HTTPException(504, "Preparing the file took too long") from None
-            if proc.returncode != 0:
-                tmp.unlink(missing_ok=True)
-                print(f"Save failed for {track_id}: {err.decode(errors='replace')[-300:]}")
-                raise HTTPException(500, "Couldn't prepare the file")
-            tmp.rename(out)
-
-    name = " - ".join(x for x in (info["artist"], info["title"]) if x) or "Raadio"
-    safe = "".join(ch for ch in name if ch not in '\\/:*?"<>|').strip()[:100] or "Raadio"
-    print(f"Saved for a listener: {name}")
-    rng = request.headers.get("range", "")
-    if not rng or rng.replace(" ", "").startswith("bytes=0-"):   # not a resumed / partial fetch
-        AUDIENCE.event("save", track_id, ip)
-    return FileResponse(out, media_type="audio/mp4", filename=f"{safe}.m4a",
-                        headers={"Cache-Control": "no-store"})
-
-
 def track_is_playing():
     if SYNC:                           # (what's heard: its writing may be over already)
         return current_track_id is not None and current_track_title != "Unknown Track"
@@ -1047,9 +983,12 @@ def like_result(msg_id, who=None):
                            (msg_id,)).fetchone()
         if not row or (who and not rank.count_vote(conn, msg_id, who, "like")):
             return
-        st = rank.step(_state(row), rank.LIKE, voters=rank.voters(conn, msg_id))
+        likers = rank.likers(conn, msg_id)
+        st = rank.step(_state(row), rank.LIKE, voters=rank.voters(conn, msg_id), likers=likers)
         love = love_of(row[6], row[7]) + 1
-        if love >= rank.STAR_LOVE and st["rank"] not in (rank.STAR, rank.BLOCKED):
+        # (a star from likes needs them from MIN_LIKERS different listeners, as moving up does:
+        # one listener liking it every day doesn't make it one)
+        if love >= rank.STAR_LOVE and likers >= rank.MIN_LIKERS and st["rank"] not in (rank.STAR, rank.BLOCKED):
             st.update(rank=rank.STAR, star_until=time.time() + rank.STAR_DAYS * 86400, moved=st["rank"])
         _write_rank(conn, msg_id, st)
         conn.execute("UPDATE track_stats SET love = ?, love_at = ? WHERE telegram_msg_id = ?", (love, time.time(), msg_id))
@@ -1892,7 +1831,7 @@ def next_up():
 
 # What's heard and what's being written (SYNC): the station writes up to SYNC_LEAD ahead, so the
 # item it's writing may be the one after the one everybody hears. current_track_* (the title,
-# votes, likes, saves) always follow what's heard: each item waits in _timeline, with where
+# votes, likes) always follow what's heard: each item waits in _timeline, with where
 # it starts in the stream, until that moment is heard (heard_tick).
 _timeline = []                 # items written but not heard yet, in stream order
 _writing = {"id": None}        # the item being written now
