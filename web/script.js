@@ -1068,6 +1068,9 @@
       if (el === cur) return;
       var warmed = warmEl === el && n === 0 && Date.now() - warmAt < 4000 && !!el.getAttribute("src");
       warmEl = null; clearTimeout(warmTimer);
+      // (stop and play again quickly: an older try on this same element may still answer
+      // later; it must leave the element alone, it belongs to this try now)
+      el._try = my;
       if (!warmed) {
         release(el);
         el.preload = "auto";
@@ -1091,12 +1094,13 @@
       function cleanup() { clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
         if (settled) return; settled = true; cleanup();
-        if (my !== gen) { release(el); return; }
+        if (my !== gen) { if (el._try === my) release(el); return; }
         ready(my, el, reason);
       }
       function bad() { fail("error"); }
       function fail(why) {
-        if (settled) return; settled = true; cleanup(); release(el);
+        if (settled) return; settled = true; cleanup();
+        if (el._try === my) release(el);
         if (my !== gen || !wanted) return;
         // The Saver stream isn't on this server (yet): use HQ instead of failing
         if (lite() && !liteWorked && n + 1 >= 3) {
@@ -3951,7 +3955,7 @@
   // Live title from the backend; a new track id also frees the vote button
   function setupNowPlaying() {
     if (!CONFIG.NOW_PLAYING_PATH) return;
-    var lastId = null, lastTitle = "", lastLive = "", failedOnce = false;
+    var lastId = null, shownId = null, lastTitle = "", lastLive = "", failedOnce = false;
     var pendingId = null, pendingTimer = 0;
     function show(d) {
       if (d.id != null && d.id !== lastId) {
@@ -3960,12 +3964,15 @@
       }
       likeKey.update(d);
       var liveNow = d.live && d.live.host ? d.live.host : "";
-      if ((d.title && d.title !== lastTitle) || liveNow !== lastLive) {
-        lastTitle = d.title || lastTitle;
+      // (a new song always replaces the old one's name, even when it came without one)
+      var newSong = d.id != null && d.id !== shownId;
+      if (newSong || (d.title && d.title !== lastTitle) || liveNow !== lastLive) {
+        if (d.id != null) shownId = d.id;
+        lastTitle = d.title || (newSong ? "Unnamed Track" : lastTitle);
         lastLive = liveNow;
         setText(ui.songName, lastTitle);
         setText(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
-        updateMeta(d.title, d.artist || "Raadio", !!d.show);
+        updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
     // (waiting: the reply comes when something changes, see watch; its round trip says nothing

@@ -26,8 +26,9 @@ PER_IP_HOUR = 8                # notes per address per hour
 SKY_EVERY = (150, 360)         # seconds between two skywriting flights (random in range)
 SKY_SHOW_FOR = 60              # players start a flight up to this long after it's announced
 
-# Starting list (studio users can add and remove words). Matched as whole words; words of
-# four letters or more also match as the start of a longer word (Farsi endings).
+# Starting list (studio users can add and remove words). Matched as whole words or with a
+# listed ending; Farsi words of four letters or more also match as the start of a longer
+# word (Farsi joins its endings on), English ones don't (cocktail, Dickens, Shiite).
 SEED_WORDS = [
     # English
     "fuck", "fucking", "fucker", "motherfucker", "fck", "shit", "bullshit", "bitch", "cunt",
@@ -50,7 +51,11 @@ _LINK = re.compile(r"(https?://|www\.|\b[a-z0-9-]+\.(com|net|org|ir|io|me|xyz|in
 
 # short words also match with these endings ("my ...", "your ...", plurals)
 _FA_ENDINGS = {"م", "ت", "ش", "ی", "ها", "های", "مو", "تو", "شو", "مون", "تون", "شون", "ای", "و"}
-_LATIN_ENDINGS = {"s", "am", "et", "esh", "ha", "aa"}
+_LATIN_ENDINGS = {"s", "am", "et", "esh", "ha", "aa",                         # Finglish
+                  "es", "ed", "er", "ers", "in", "ing", "y", "ie", "ies",       # English
+                  "head", "heads", "face", "sucker", "suckers", "hole", "holes"}
+# invisible marks that turn the text around them (embeddings, overrides, isolates)
+_BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
 
 
 def _endings(word: str):
@@ -138,7 +143,7 @@ class FlamingoNotes:
         bad = self._matchers()
         for w in words:
             for b in bad:
-                if w == b or (len(b) >= 4 and w.startswith(b)) or \
+                if w == b or (len(b) >= 4 and _is_farsi(b) and w.startswith(b)) or \
                         (w.startswith(b) and w[len(b):] in _endings(b)):
                     return "That word can't fly. Try saying it another way."
         for b in bad:                        # letters spread out to dodge the list
@@ -150,6 +155,7 @@ class FlamingoNotes:
     @staticmethod
     def clean(text):
         text = re.sub(r"[\x00-\x1f\x7f]", " ", text or "")
+        text = _BIDI.sub("", text)
         return re.sub(r"\s+", " ", text).strip()
 
     def add(self, text, ip, source="listener"):
