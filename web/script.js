@@ -3044,8 +3044,8 @@
       "Message to the chat": "پیام به گفتگو", "Month": "ماه", "Most downloaded": "بیشترین دانلود", "Most played": "بیشترین پخش",
       "Most dislikes": "بیشترین نپسندیدن", "A–Z": "الفبا", "Every song starts at 0. Dislikes move it down, likes up; blocked is off the air until changed by hand. A star (many likes, pinned or newly posted, or the ★ button) plays most for two weeks, then it's tier 1.":
         "هر آهنگ از رده‌ی ۰ شروع می‌کند. نپسندیدن پایینش می‌برد و پسندیدن بالا؛ مسدود تا تغییر دستی پخش نمی‌شود. ستاره (پسندِ زیاد، سنجاق یا تازه در کانال، یا دکمه‌ی ★) دو هفته بیشترین پخش را دارد و بعد رده‌ی ۱ می‌شود.", "Most skipped": "بیشترین رد شده", "My studio": "استودیوی من", "New note": "یادداشت تازه",
-      "Not now": "الان نه", "Notes with these words (or ones starting with them) can't be sent. Tap a word to allow it again.":
-        "یادداشت‌هایی که این کلمه‌ها (یا کلمه‌هایی که با آن‌ها شروع می‌شوند) را دارند فرستاده نمی‌شوند. برای آزاد کردن، روی کلمه بزنید.",
+      "Not now": "الان نه", "Notes with these words can't be sent, nor with a Persian word that starts with one of them. Tap a word to allow it again.":
+        "یادداشت‌هایی که این کلمه‌ها (یا کلمه‌ای فارسی که با یکی از آن‌ها شروع شود) را دارند فرستاده نمی‌شوند. برای آزاد کردن، روی کلمه بزنید.",
       "Now playing on air": "در حال پخش", "Off air": "خاموش", "On air": "روی آنتن", "Online": "آنلاین", "Play": "پخش",
       "Play now": "همین حالا پخش کن", "Play the queue": "پخش صف", "Realtime": "لحظه‌ای", "Rec": "ضبط", "Record": "ضبط",
       "Record or upload something, then put it on air at a set time.": "چیزی ضبط یا بارگذاری کنید، بعد آن را برای ساعت مشخصی روی آنتن بگذارید.",
@@ -3087,7 +3087,10 @@
       "This device can't make a high-quality recording; the on-air version will still be saved": "این دستگاه نمی‌تواند ضبط باکیفیت بسازد؛ نسخه‌ی پخش‌شده ذخیره می‌شود",
       "High quality": "کیفیت بالا", "On-air version": "نسخه‌ی پخش‌شده", "Mixing the high-quality file…": "در حال ساخت فایل باکیفیت…",
       "You're live": "شما زنده هستید", "Your mic is off while the song plays.": "تا آهنگ پخش می‌شود میکروفون شما خاموش است.",
-      "downloads": "دانلود", "made by Hootan": "ساخته‌ی هوتن", "plays": "پخش", "dislikes": "نپسندیدن", "skipped": "رد شده", "tuning": "شنونده"
+      "downloads": "دانلود", "made by Hootan": "ساخته‌ی هوتن", "plays": "پخش", "dislikes": "نپسندیدن", "skipped": "رد شده", "tuning": "شنونده",
+      "Est. frequency Raadio": "فرکانس ثابت رادیو",
+      "How long they listen": "چقدر گوش می‌دهند",
+      "median": "میانه",
     };
     var PATTERNS = [[/^Signed in as (.+)$/, "واردشده با نام $1"], [/^Connected via (.+)$/, "وصل از طریق $1"],
       [/^Switched to (.+)$/, "تغییر به $1"], [/^Reconnecting \((.+)\)$/, "اتصال دوباره ($1)"], [/^Lite mode on \((.+)\)$/, "حالت سبک روشن شد ($1)"],
