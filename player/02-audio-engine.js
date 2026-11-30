@@ -1,0 +1,1323 @@
+  /* ---------------- Audio engine ----------------
+     Two <audio> elements. A new connection is prepared on the idle one while the
+     current one finishes its buffered audio, then they crossfade. A near-silent
+     loop runs during any gap so Android keeps the page "playing" with the screen off
+     (a silent page gets its timers frozen, which is why track changes stopped). */
+  var engine = (function () {
+    var A = new Audio(), B = new Audio();
+    var cur = A, nxt = B;
+    var keep = new Audio();
+    var handlers = {};
+    var wanted = false, connecting = false, unlocked = false;
+    var gen = 0, held = null, holdTimer = null, fadeTimer = null;
+    var lastTime = 0, lastAdvance = 0, lastBufEnd = 0, lastGrow = 0;
+    var interrupted = 0, intTimer = 0;     // when the phone paused us (see the "pause" listener)
+    var bufDelay = 7; // seconds buffered ahead (Icecast's burst, see streamInfo); set from the stream on each connect (resetWatch)
+    // The moment being heard, on this device's clock, driven by the audio element's own
+    // playback position: it moves exactly as the sound does (stops on a stall, speeds up
+    // while catching up) instead of jumping whenever the delay estimate is corrected.
+    // K links the two clocks and is nudged towards the estimate only very slowly.
+    var hc = { el: null, k: 0, ct: -1, at: 0, shown: 0, last: 0, exact: false };
+    function heardAt() {
+      if (synced && syncing()) return Date.now() / 1000;      // (the moment due now: see sync)
+      // (straight from the stream when it can say: bufDelay starts each new connection at the
+      // burst's size on paper, which for Opus is 1.5-2 s off, and the drift below took a
+      // minute to make that up: the music ran ahead of the timeline after every reconnect)
+      var due = audible(cur) ? heardDue(cur) : null;
+      var nowS = Date.now() / 1000, est = due != null ? due : nowS + edgeOf(cur) - bufDelay;
+      if (!audible(cur)) { hc.el = null; return est; }
+      var ct = cur.currentTime, t = performance.now();
+      if (hc.el !== cur || ct < hc.ct - 0.5) {            // new stream: start over
+        hc.el = cur; hc.k = est - ct; hc.ct = ct; hc.at = t; hc.shown = 0; hc.last = t; hc.exact = due != null;
+      } else if (ct !== hc.ct) { hc.ct = ct; hc.at = t; }
+      // between the element's (coarse) updates, run on at the playback rate, never far
+      var run = Math.min(0.25, (t - hc.at) / 1000 * (cur.playbackRate || 1));
+      var target = est - ct, dt = Math.min(0.5, (t - hc.last) / 1000 || 0);
+      hc.last = t;
+      if (Math.abs(target - hc.k) > 2.5) hc.k = target;    // way off (e.g. after a long stall)
+      else if (due != null && !hc.exact) { hc.k = target; hc.exact = true; }   // the stream can say now: from there
+      else {                                               // otherwise drift, at most 3% speed
+        var step = 0.03 * dt;
+        hc.k += Math.max(-step, Math.min(step, target - hc.k));
+      }
+      var v = hc.k + ct + run;
+      if (v < hc.shown && hc.shown - v < 0.3) v = hc.shown; // never step backwards
+      hc.shown = v;
+      return v;
+    }
+    var canFade = (function () { try { var a = new Audio(); a.volume = 0.5; return a.volume === 0.5; } catch (e) { return false; } })();
+
+    [A, B].forEach(function (el) {
+      // (when this stream's data started arriving, and how big a burst came with it: see lag())
+      el.addEventListener("loadstart", function () { if (!el._feed) el._t0 = 0; });
+      el.addEventListener("loadedmetadata", function () {
+        if (el._feed || !/\/radio/.test(el.src)) return;              // (fed in: see feed)
+        // when Icecast sent the burst: just after we asked for it (on a slow line the burst
+        // takes a while to arrive, and its first bytes alone made this up to 1 s late)
+        var nowS = Date.now() / 1000;
+        el._t0 = el._req && srv.rtt < 5 ? Math.min(nowS, el._req + srv.rtt / 2) : nowS;
+        var info = streamInfo(el.src);
+        el._ogg = info.ogg; el._kbit = info.kbit; el._burstBytes = info.bytes; el._burst = info.burst;
+        el._edge0 = edgeOf(el);
+        el._ct0 = 0;
+      });
+      // where its clock starts: 0, or (Chrome, Opus) the encoder's clock at the burst's start
+      el.addEventListener("loadeddata", function () {
+        if (!el._t0 || el._feed) return;
+        el._ct0 = el.currentTime || 0;
+        if (el._ogg && sideClock === null) sideClock = !(el._ct0 > 1);   // (on the encoder's clock: no need)
+      });
+      el.preload = "none";
+      el.setAttribute("playsinline", "");
+      el.addEventListener("ended", function () { if (el === cur && wanted && el.src !== keep.src) curDown("ended"); });
+      el.addEventListener("error", function () {
+        if (el === cur && wanted && el.getAttribute("src") && el.src !== keep.src) curDown("error");
+      });
+      // ran out of audio (slow network, dropped connection): say so at once, so the tuning
+      // sound covers the gap instead of silence
+      // (not our own jump into step with everyone, see sync: the player waits a moment there)
+      el.addEventListener("waiting", function () { if (el === cur && wanted && !connecting && el.src !== keep.src && !(el._sought && performance.now() - el._sought < 1500)) starve(true); });
+      el.addEventListener("playing", function () { if (el === cur) starve(false); });
+      // The phone paused us: another app made a sound (a video, a voice message), a call came
+      // in, the headphones came out. This used to count as pressing stop, so the radio stayed
+      // off when the other app was done. Now it's an interruption: phones often hand the sound
+      // back by themselves (then it just carries on), and otherwise it comes back the moment
+      // you return to Raadio or press play on the lock screen.
+      el.addEventListener("pause", function () {
+        if (el !== cur || !wanted || el.ended || !el.getAttribute("src") || el.src === keep.src) return;
+        if (fadeTimer || interrupted) return;
+        interrupted = Date.now();
+        emit("state", "paused");
+        clearTimeout(intTimer);
+        // not back within 20 s: let the connection go (no data used while it waits)
+        intTimer = setTimeout(function () {
+          if (interrupted && cur.paused) { gen++; release(cur); release(nxt); stopKeep(); connecting = false; }
+        }, 20000);
+      });
+      el.addEventListener("play", function () {
+        if (el !== cur || !interrupted) return;
+        var away = Date.now() - interrupted;
+        interrupted = 0; clearTimeout(intTimer);
+        // handed back quickly: carry on; after a longer pause, jump back to what's on air now
+        if (away > 8000) connect("resume"); else emit("state", "live");
+      });
+    });
+
+    keep.loop = true;
+    keep.preload = "auto";
+    keep.src = silentWav();
+
+    var starving = false;
+    var stallAt = 0;
+    function starve(on) {
+      if (on === starving) return;
+      starving = on;
+      if (on) stallAt = Date.now();
+      else if (stallAt) { if (!(cur._sought && performance.now() - cur._sought < 1500)) weak.stalled(Date.now() - stallAt); stallAt = 0; }
+      emit(on ? "stall" : "flow");
+    }
+    function emit(evt, data) { (handlers[evt] || []).forEach(function (fn) { try { fn(data); } catch (e) { console.error(e); } }); }
+    function on(evt, fn) { (handlers[evt] = handlers[evt] || []).push(fn); }
+
+    function silentWav() {
+      var rate = 8000, n = rate;   // 1 s, 16-bit mono
+      var buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+      function w(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
+      w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt ");
+      v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+      v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+      w(36, "data"); v.setUint32(40, n * 2, true);
+      // ±1 LSB (about -90 dB): inaudible, but not digital silence, so the page still counts as playing
+      for (var i = 0; i < n; i++) v.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
+      return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+    }
+
+    // Opus if this browser says it can play it, MP3 otherwise. A fallback to MP3 after
+    // failures lasts only until the page is reloaded: a server restart used to be enough
+    // to switch a listener to MP3 for a whole day.
+    store.del("raadio.codec");
+    var useOpus = (function () {
+      try { return !!new Audio().canPlayType('audio/ogg; codecs="opus"'); } catch (e) { return false; }
+    })();
+    var opusWorked = false;
+    var playedHere = false;          // a stream has played from the current address (see fail)
+    var QUALITY_FADE_MS = 1200;      // HQ <-> Saver: long and eased, so the change in tone isn't a step
+    var everPlayed = false;          // anything has played since the page opened
+    // "high" (HQ) or "saver", for Opus and MP3 alike
+    var quality = store.get("raadio.quality", "high") === "saver" ? "saver" : "high";
+    var prefer = quality;            // what the listener picked (quality: what's playing; see weak)
+    // In Iran (the device's time zone, which a VPN doesn't change) the line abroad is long
+    // and often throttled: unless the listener has picked a quality, start on Saver (half
+    // the data, so the first seconds arrive sooner) and go up to HQ by itself once the stream
+    // has played steadily (weak.tick), the same way as after a weak spell.
+    var startLow = store.get("raadio.quality", null) === null && (function () {
+      try { return Intl.DateTimeFormat().resolvedOptions().timeZone === "Asia/Tehran"; } catch (e) { return false; }
+    })();
+    if (startLow) quality = "saver";
+    var liteWorked = false;
+    function lite() { return quality === "saver"; }
+    // The burst Icecast sends a new listener (deploy/icecast). MP3: what browsers wait for
+    // before they start playing, plus 3 s; in seconds that's exact. Opus: ~28 s more on top,
+    // the buffer that carries the music through a dropped connection (see feed); Opus's
+    // bitrate varies, and with the Ogg pages its bursts hold less than their bytes say
+    // (measured against the encoder's clock: 56 KB was ~6.0 s for HQ, not 7, and 44 KB ~10.1 s
+    // for Saver, not 11; the rest at ~8.4 KB/s and ~4.2 KB/s). Only players without that clock
+    // go by these figures.
+    function streamInfo(url) {
+      var ogg = /\.opus/.test(url), small = /-lite\./.test(url);
+      var kbit = ogg ? (small ? 32 : 64) : (small ? 64 : 128);
+      var bytes = ogg ? (small ? 128000 : 256000) : (small ? 152000 : 176000);
+      return { ogg: ogg, kbit: kbit, bytes: bytes, burst: ogg ? (small ? 30.1 : 29.8) : bytes * 8 / 1000 / kbit };
+    }
+    function burstSeconds() { return streamInfo(streamUrl()).burst; }
+    function streamUrl() {
+      var path = useOpus ? (lite() ? CONFIG.STREAM_OPUS_LITE : CONFIG.STREAM_OPUS)
+                         : (lite() ? CONFIG.STREAM_MP3_LITE : CONFIG.STREAM_MP3);
+      return hosts.current() + path + "?t=" + Date.now();
+    }
+
+    function release(el) {
+      if (el._feed) { el._feed.stop(); el._feed = null; }
+      el._g0 = null;                   // (its side clock was for the stream it had: see openStream)
+      try { el.pause(); } catch (e) { /* ignore */ }
+      el.removeAttribute("src");
+      try { el.load(); } catch (e) { /* ignore */ }
+      el.volume = 1;
+      el.playbackRate = 1;
+      el.preload = "none";
+    }
+
+    function audible(el) { return !!el.getAttribute("src") && el.src !== keep.src && !el.paused && !el.ended && el.readyState >= 2; }
+    function bufferedEnd(el) { try { var b = el.buffered; return b.length ? b.end(b.length - 1) : 0; } catch (e) { return 0; } }
+    function ahead(el) { return Math.max(0, bufferedEnd(el) - el.currentTime); }
+    // ---- Which moment is this speaker playing? ----
+    // The server's /now-playing gives: `edge`, how far each stream's newest audio runs ahead
+    // of its due time (the controller keeps ~1 s queued in front of real time), and `clock`,
+    // when the encoder's first sample was due. started_at and the waveform are due times.
+    var srv = { edge: null, clock: null, off: 0, rtt: 1e9, at: 0, sync: null, seen: [] };
+    // ---- The station's clock against this device's (srv.off) ----
+    // Each /now-playing reply says what time it is at the station. It was said somewhere between
+    // the asking and the reply arriving, so it's right to within half the round trip: the faster
+    // the reply, the closer it pins the two clocks. What counts is the best of the last 10
+    // minutes' replies, each a little less trusted the older it is (two clocks can run a hair
+    // apart: 50 ppm allowed, generous). Only replies from then on count once a clock is set: this
+    // device's (its time moved unlike the page's steady clock: set, or it slept), or the
+    // server's (a reply that can't be squared with the best one).
+    // (It used to take any reply within 30 ms of the fastest, and every minute whichever came:
+    // the clock moved by tens of ms every few replies, and every speaker with it. Chrome hid
+    // that with its 0.2% nudge; Firefox, which can only jump, hiccupped.)
+    function clockSample(off, rtt, at) {
+      var s = srv.seen, b = null, i, wall = Date.now() / 1000, mono = performance.now() / 1000;
+      if (s.length && Math.abs(wall - srv.wall - (mono - srv.mono)) > 0.1) s.length = 0;   // (this device's clock was set)
+      srv.wall = wall; srv.mono = mono;
+      function loose(x) { return x.rtt / 2 + 5e-5 * (at - x.at); }
+      for (i = 0; i < s.length; i++) if (!b || loose(s[i]) < loose(b)) b = s[i];
+      if (b && Math.abs(off - b.off) > rtt / 2 + loose(b) + 0.025) s.length = 0;   // (a clock was set)
+      s.push({ off: off, rtt: rtt, at: at });
+      while (at - s[0].at > 600 || s.length > 240) s.shift();
+      for (i = 0, b = null; i < s.length; i++) if (!b || loose(s[i]) < loose(b)) b = s[i];
+      srv.off = b.off; srv.rtt = b.rtt; srv.at = at;
+    }
+    function edgeOf(el) {
+      var e = srv.edge && (el && el._ogg ? srv.edge.opus : srv.edge.mp3);
+      return typeof e === "number" ? e : -CONFIG.SERVER_DELAY_S;     // (older server: its `delay`)
+    }
+    // Chrome plays an Opus stream on the encoder's own clock (Ogg granule positions), so
+    // currentTime + clock is exactly the due time of what's playing, however much is buffered
+    // or however big the burst really was (Opus's bitrate varies). Other players start at 0.
+    function onClock(el) {
+      if (!el._ogg || srv.clock == null || !el._t0) return false;
+      var start = srv.clock + srv.off + el._ct0;                      // the burst's first sound
+      return Math.abs(start - (el._t0 + el._edge0 - el._burst)) < Math.max(5, el._burst);
+    }
+    // The due time (on this device's clock) of the sound under the playhead; null = unknown.
+    // Otherwise from the burst: Icecast sends a new listener its burst (burstSeconds) the
+    // moment it connects, ending at the stream's edge, then the stream in real time.
+    // (The browser's own "buffered" can't be used: Chrome only reports the couple of seconds
+    // it has unpacked, and skips were landing up to 8 s off.)
+    var MP3_SHIFT = 0.015;
+    function heardDue(el) {
+      if (!el || !el._t0 || !(el.currentTime > 0 || (el._g0 != null && el.readyState >= 2))) return null;
+      var sp = streamPos(el);
+      if (sp != null) return srv.clock + srv.off + sp - cutsBefore(sp);   // (see openStream; cuts: see sync)
+      // (MP3 really plays a little further along than its bytes say: measured against Opus's
+      // exact clock; mostly the part-frame it skips at the burst's start)
+      return el._t0 + el._edge0 - el._burst + (el.currentTime - el._ct0) + (el._ogg ? 0 : MP3_SHIFT);
+    }
+    // ---- Everyone hears the same moment (the server's SYNC) ----
+    // The station runs `lead` seconds ahead of what's heard, and every player plays the moment
+    // due now on the station's clock (its own clock set by srv.off): so all of them play the
+    // same moment together, each with `lead` seconds in hand. A skip is a cut: at `at` everyone
+    // jumps from stream second `from` to `to`, and the clock loses `shift` from there on.
+    // Players on the encoder's clock (Opus: fed in, or Safari's side clock) can do this; MP3
+    // plays on by itself as before.
+    // where this player is: seconds into the encoder's stream (null: it can't tell)
+    function streamPos(el) {
+      if (!el || !el._ogg || srv.clock == null) return null;
+      if (el._feed || onClock(el)) return el.currentTime;
+      if (el._g0 != null) return el._g0 + el.currentTime;
+      return null;
+    }
+    function setPos(el, sp) {
+      try { el.currentTime = el._feed || onClock(el) ? sp : sp - el._g0; } catch (e) { /* ignore */ }
+      lastTime = 0;                                   // (the watchdog: a jump back isn't a stall)
+    }
+    // what the cuts before stream second sp took off the clock
+    function cutsBefore(sp) {
+      var y = srv.sync;
+      if (!y) return 0;
+      var z = y.before || 0;
+      for (var i = 0; i < y.cuts.length; i++) if (y.cuts[i].to <= sp) z += y.cuts[i].shift;
+      return z;
+    }
+    // where everyone is now (stream seconds)
+    function syncTarget() {
+      var y = srv.sync, now = Date.now() / 1000, z = y.before || 0;
+      for (var i = 0; i < y.cuts.length; i++) if (y.cuts[i].at + srv.off <= now) z += y.cuts[i].shift;
+      return now - srv.off - srv.clock + z;
+    }
+    var synced = false, nudging = false;
+    function syncing() { return !!srv.sync && srv.clock != null && streamPos(cur) != null; }
+    // ---- Firefox (Gecko) ----
+    // Its playhead can't be read or steered as Chrome's and Safari's can, and this sync made
+    // Firefox wobble (a jump every second or so, 0.1-0.4 s back and forth) and after ~20 s go
+    // silent, the time still moving. Three things are different there (measured in Zen, Firefox
+    // 159, on a Mac):
+    // - currentTime moves in 40 ms steps, so a reading can be up to 80 ms old. Taken as the
+    //   playhead, that's "a few hundredths off" all the time: the nudge switched speed up to 20
+    //   times a second, and now and then a reading set off a jump.
+    // - a change of speed moves the playhead ~30 ms at once, so a nudge there is a skip, not a
+    //   gentle correction.
+    // - after a jump the playhead stands still: ~50 ms, but after a run of jumps and speed
+    //   changes a second or more. Taken as being late, that set off the next jump half a second
+    //   later, and the next: the playhead never got going again (the silence), moved on only by
+    //   the jumps.
+    // So in Firefox the playhead is where the freshest of the last 1.5 s of readings puts it (a
+    // reading is only ever behind it, never ahead; 1.5 s, so a background tab's slower timer
+    // still gets a few), the speed is never changed, and after a jump nothing is judged until
+    // the playhead has moved on from it. (Against the station's clock it held within 15 ms for
+    // minutes with no correction at all, so jumps alone keep it in step.)
+    var GECKO = typeof HTMLMediaElement !== "undefined" && typeof HTMLMediaElement.prototype.mozCaptureStream === "function";
+    var gk = null;                   // { el, sought, sp, w (when sp last moved), moved, at: [[w, sp - w]] }
+    function geckoPos(el, sp, now) {
+      var w = now / 1000, o = sp - w, best = -1e9, i;
+      if (!gk || gk.el !== el || gk.sought !== el._sought) gk = { el: el, sought: el._sought, sp: sp, w: w, moved: !el._sought, at: [] };
+      if (sp !== gk.sp) { gk.moved = true; gk.sp = sp; gk.w = w; }
+      if (!gk.moved) return now - el._sought > 3000 ? { sp: sp, sure: false } : null;   // (a jump still landing)
+      if (w - gk.w > 0.15) { gk.at = []; return { sp: sp, sure: false }; }              // (standing still)
+      while (gk.at.length && w - gk.at[0][0] > 1.5) gk.at.shift();
+      for (i = 0; i < gk.at.length; i++) best = Math.max(best, gk.at[i][1]);
+      if (o < best - 0.1) { gk.at = []; best = -1e9; }     // (more than a step behind the rest: it lost time unseen, start again)
+      gk.at.push([w, o]);
+      best = Math.max(best, o);
+      return { sp: w + best, sure: w - gk.at[0][0] >= 0.25 };
+    }
+    setInterval(function () {
+      if (!srv.sync || srv.clock == null || !wanted || connecting || held || fadeTimer || weak.op) return;
+      var el = cur;
+      if (!audible(el)) return;
+      var sp = streamPos(el);
+      if (sp == null) { synced = false; return; }
+      var t = syncTarget(), now = performance.now(), g = null;
+      if (GECKO && !(g = geckoPos(el, sp, now))) return;
+      if (g) sp = g.sp;
+      var err = sp - t;
+      // (a jump is still landing. Firefox: until its playhead is read well, unless it's far off
+      // with no jump of its own just before, as when the stream has just started)
+      if (g ? !g.sure && ((el._sought && now - el._sought < 3000) || Math.abs(err) < 0.5) : el._sought && now - el._sought < 400) return;
+      // A jump lands a little late (the player has to start again from there), and by how much
+      // differs: each one learns from the last, so the next lands on time. (Firefox: only from
+      // an ordinary landing, not one where the playhead stood still for long.)
+      if (el._sought && !el._learnt) {
+        el._learnt = true;
+        if (Math.abs(err) < (g ? 0.15 : 0.5)) el._lead = clamp((el._lead || 0) - err, -0.1, 0.4);
+      }
+      if (Math.abs(err) > 0.06) {
+        // off by more than a hair (just started, a cut, back from a stall): jump there, if it's
+        // in hand. (Not in hand: what everyone hears now never came here, or a relay sends
+        // too little; it plays on by itself.)
+        var b = el.buffered;
+        if (b.length && t >= b.start(0) && t <= bufferedEnd(el) - 0.5) {
+          setPos(el, t + (el._lead != null ? el._lead : el._feed ? 0.03 : seekLead));
+          el._sought = now; el._learnt = false;
+          if (!synced) emit("synced", { by: err });
+          synced = true;
+        } else synced = false;
+        if (nudging) { nudging = false; try { el.playbackRate = 1; } catch (e) { /* ignore */ } }
+        return;
+      }
+      synced = true;
+      if (g) return;                                         // (Firefox never changes speed: see geckoPos)
+      // a few hundredths off (the devices' sound clocks run a hair apart): 0.2% faster or
+      // slower until it's back (a pitch change of 3 cents, too small to hear: a semitone is 100)
+      if (!nudging && Math.abs(err) > 0.012) nudging = true;
+      else if (nudging && Math.abs(err) < 0.004) nudging = false;
+      var r = nudging && rateWorks ? (err > 0 ? 0.998 : 1.002) : 1;
+      if (r !== 1) { try { el.preservesPitch = false; el.webkitPreservesPitch = false; el.mozPreservesPitch = false; } catch (e) { /* ignore */ } }
+      if (el.playbackRate !== r) { try { el.playbackRate = r; } catch (e) { /* ignore */ } }
+    }, 50);
+
+    // Safari plays Opus from 0, not on the encoder's clock (see onClock), so it can't say which
+    // moment it's playing: the timeline went by the burst's size, which varies with the music,
+    // and switching HQ <-> Saver couldn't be lined up (it jumped ~4.5 s). The stream itself can
+    // say: a second request made together with the player's gets the very same burst from
+    // Icecast (checked: every time, within 50 ms of each other), and its first audio page's
+    // granule position is that moment on the encoder's clock. Read just that, and hang up.
+    var sideClock = null;            // does this browser need it? (learned from its first stream)
+    function hasClock(el) { return onClock(el) || (!!el._ogg && el._g0 != null && srv.clock != null); }
+    function opusSamples(b, o, len) { // 48 kHz samples in one Opus packet (RFC 6716, 3.1)
+      var toc = b[o], cfg = toc >> 3, c = toc & 3;
+      var fs = cfg < 12 ? [480, 960, 1920, 2880][cfg & 3] : cfg < 16 ? [480, 960][cfg & 1] : [120, 240, 480, 960][cfg & 3];
+      return fs * (c === 0 ? 1 : c < 3 ? 2 : len > 1 ? b[o + 1] & 63 : 1);
+    }
+    // where the first audio page starts on the encoder's clock (seconds), less the stream's
+    // pre-skip as Chrome counts it (checked against Chrome's own clock: the same to the ms);
+    // undefined: more bytes needed
+    function firstPage(b) {
+      var i = 0, k, skip = 312;
+      while (i + 27 <= b.length) {
+        if (b[i] !== 79 || b[i + 1] !== 103 || b[i + 2] !== 103 || b[i + 3] !== 83) { i++; continue; }   // "OggS"
+        var n = b[i + 26], body = i + 27 + n, size = 0;
+        if (body > b.length) return undefined;
+        for (k = 0; k < n; k++) size += b[i + 27 + k];
+        if (body + size > b.length) return undefined;
+        var lo = (b[i + 6] | b[i + 7] << 8 | b[i + 8] << 16 | b[i + 9] << 24) >>> 0;
+        var hi = (b[i + 10] | b[i + 11] << 8 | b[i + 12] << 16 | b[i + 13] << 24) >>> 0;
+        if (size >= 12 && b[body] === 79 && b[body + 4] === 72) skip = b[body + 10] | b[body + 11] << 8;   // "OpusHead"
+        if ((lo || hi) && hi < 0x80000000 && !(b[i + 5] & 1)) {        // audio, not continued from before
+          var samples = 0, len = 0, o = body;
+          for (k = 0; k < n; k++) {
+            len += b[i + 27 + k];
+            if (b[i + 27 + k] < 255) { if (len) samples += opusSamples(b, o, len); o += len; len = 0; }
+          }
+          return (hi * 4294967296 + lo - samples - skip) / 48000;
+        }
+        i = body + size;
+      }
+      return undefined;
+    }
+    function openStream(el, url) {
+      if (el._feed) { el._feed.stop(); el._feed = null; }
+      el._req = Date.now() / 1000; el._g0 = null;
+      if (useMSE && /\.opus/.test(url)) { feed(el, url); return; }
+      el.src = url;
+      if (sideClock === false || !/\.opus/.test(url) || !window.fetch || !window.AbortController) return;
+      var src = el.src, ctrl = new AbortController(), buf = new Uint8Array(0), over = false;
+      function done(g) {
+        if (over) return;
+        over = true;
+        try { ctrl.abort(); } catch (e) { /* ignore */ }
+        if (g != null && el.src === src) el._g0 = g;
+      }
+      setTimeout(function () { done(null); }, 10000);
+      fetch(url.replace(/\?.*/, "") + "?c=" + Date.now(), { cache: "no-store", signal: ctrl.signal }).then(function (res) {
+        if (!res.ok || !res.body || !res.body.getReader) { done(null); return; }
+        var reader = res.body.getReader();
+        (function more() {
+          reader.read().then(function (r) {
+            if (over) return;
+            if (r.done) { done(null); return; }
+            var b = new Uint8Array(buf.length + r.value.length);
+            b.set(buf); b.set(r.value, buf.length); buf = b;
+            var g = firstPage(buf);
+            if (g !== undefined) done(g);
+            else if (buf.length > 65536) done(null);
+            else more();
+          }, function () { done(null); });
+        })();
+      }, function () { done(null); });
+    }
+
+    // ---- Ogg Opus -> WebM, for Media Source in browsers that only take WebM (Chrome, Firefox) ----
+    // The station's Opus stream is Ogg; Chrome's and Firefox's Media Source take Opus only in
+    // WebM. Each Ogg page's packets become one WebM cluster (no re-encoding: the same Opus
+    // packets), timed from the first audio page firstPage() reads the clock from, so the feed's
+    // clock (timestampOffset = that page's moment) holds just as with Ogg in Safari.
+    function OggToWebm() {
+      var buf = new Uint8Array(0), started = false, part = null, samples = 0;
+      function vint(n) {                                  // EBML size, always 8 bytes (valid, simple)
+        var b = new Uint8Array(8); b[0] = 1;
+        for (var k = 7; k >= 1; k--) { b[k] = n & 255; n = Math.floor(n / 256); }
+        return b;
+      }
+      function cat(list) {
+        var n = 0, k; for (k = 0; k < list.length; k++) n += list[k].length;
+        var o = new Uint8Array(n), at = 0;
+        for (k = 0; k < list.length; k++) { o.set(list[k], at); at += list[k].length; }
+        return o;
+      }
+      function el(id, body) { return cat([new Uint8Array(id), vint(body.length), body]); }
+      function uint(id, v) {
+        var b = []; do { b.unshift(v & 255); v = Math.floor(v / 256); } while (v > 0);
+        return el(id, new Uint8Array(b));
+      }
+      function str(id, t) { var b = new Uint8Array(t.length); for (var k = 0; k < t.length; k++) b[k] = t.charCodeAt(k); return el(id, b); }
+      function flt(id, v) { var b = new Uint8Array(8); new DataView(b.buffer).setFloat64(0, v); return el(id, b); }
+      function init(head) {                                // EBML header, Segment (size unknown), Info, Tracks
+        var ch = head.length > 9 ? head[9] : 2;
+        return cat([
+          el([0x1A, 0x45, 0xDF, 0xA3], cat([uint([0x42, 0x86], 1), uint([0x42, 0xF7], 1), uint([0x42, 0xF2], 4), uint([0x42, 0xF3], 8),
+                                            str([0x42, 0x82], "webm"), uint([0x42, 0x87], 4), uint([0x42, 0x85], 2)])),
+          new Uint8Array([0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+          el([0x15, 0x49, 0xA9, 0x66], cat([uint([0x2A, 0xD7, 0xB1], 1000000), str([0x4D, 0x80], "raadio"), str([0x57, 0x41], "raadio")])),
+          el([0x16, 0x54, 0xAE, 0x6B], el([0xAE], cat([uint([0xD7], 1), uint([0x73, 0xC5], 1), uint([0x83], 2), str([0x86], "A_OPUS"),
+            el([0x63, 0xA2], head), uint([0x56, 0xBB], 80000000), el([0xE1], cat([flt([0xB5], 48000), uint([0x9F], ch)]))])))
+        ]);
+      }
+      function cluster(packets) {                          // one page's packets: [{data, at (samples)}]
+        if (!packets.length) return null;
+        var tc = Math.round(packets[0].at / 48), blocks = [uint([0xE7], tc)];
+        for (var k = 0; k < packets.length; k++) {
+          var rel = Math.round(packets[k].at / 48) - tc;
+          var h = new Uint8Array([0x81, (rel >> 8) & 255, rel & 255, 0x80]);   // track 1, keyframe
+          blocks.push(el([0xA3], cat([h, packets[k].data])));
+        }
+        return el([0x1F, 0x43, 0xB6, 0x75], cat(blocks));
+      }
+      return {
+        // more Ogg bytes in; the WebM bytes they make (an init segment first)
+        push: function (bytes) {
+          var b = new Uint8Array(buf.length + bytes.length); b.set(buf); b.set(bytes, buf.length); buf = b;
+          var i = 0, res = [];
+          while (i + 27 <= buf.length) {
+            if (buf[i] !== 79 || buf[i + 1] !== 103 || buf[i + 2] !== 103 || buf[i + 3] !== 83) { i++; continue; }
+            var n = buf[i + 26], body = i + 27 + n, size = 0, k;
+            if (body > buf.length) break;
+            for (k = 0; k < n; k++) size += buf[i + 27 + k];
+            if (body + size > buf.length) break;
+            var cont = buf[i + 5] & 1, lo = (buf[i + 6] | buf[i + 7] << 8 | buf[i + 8] << 16 | buf[i + 9] << 24) >>> 0;
+            var hi = (buf[i + 10] | buf[i + 11] << 8 | buf[i + 12] << 16 | buf[i + 13] << 24) >>> 0;
+            if (size >= 8 && buf[body] === 79 && buf[body + 4] === 72) {   // "OpusHead"
+              res.push(init(buf.slice(body, body + size)));
+            } else if (!started && (lo || hi) && hi < 0x80000000 && !cont) {
+              started = true;                              // (from the same page as firstPage)
+            }
+            if (started) {
+              var packets = [], o = body, len = 0;
+              if (cont && !part) {                         // (the rest of a packet we never saw the start of)
+                for (k = 0; k < n && buf[i + 27 + k] === 255; k++) o += 255;
+                if (k < n) { o += buf[i + 27 + k]; k++; } else { i = body + size; continue; }
+              } else k = 0;
+              for (; k < n; k++) {
+                len += buf[i + 27 + k];
+                if (buf[i + 27 + k] < 255) {
+                  var d = buf.slice(o, o + len);
+                  if (part) { d = cat([part, d]); part = null; }
+                  if (d.length) { packets.push({ data: d, at: samples }); samples += opusSamples(d, 0, d.length); }
+                  o += len; len = 0;
+                }
+              }
+              if (len) part = part ? cat([part, buf.slice(o, o + len)]) : buf.slice(o, o + len);   // (goes on next page)
+              var c = cluster(packets);
+              if (c) res.push(c);
+            }
+            i = body + size;
+          }
+          buf = buf.slice(i);
+          return res;
+        }
+      };
+    }
+
+    // ---- The stream fed in by the page (Media Source): Safari on a Mac, Chrome, Firefox ----
+    // A browser playing a live stream itself waits for a good deal in hand before it plays
+    // (Safari ~4.5 s; Chrome a whole 32 KB beyond the playhead, ~2 s of MP3, ~4 s of Opus), so a
+    // skip couldn't land sooner. Fed in by the page through Media Source, it plays on with under
+    // a second in hand (measured in Safari: 8 s with 0.6-0.9 s, no stutter), at any speed, and on
+    // the encoder's own clock (the first page's moment set as where the data starts), so skips,
+    // lined-up quality switches and the timeline all work as before, and skips land sooner.
+    // Safari takes the Ogg as it comes; Chrome and Firefox take Opus only in WebM, so the page
+    // repackages it (OggToWebm). Not on iPhone (no Media Source there). ?mse=0 turns it off.
+    var MSE_TYPE = (function () {
+      try {
+        if (!(window.MediaSource && window.fetch && window.ReadableStream && window.AbortController)) return null;
+        if (MediaSource.isTypeSupported('audio/ogg; codecs="opus"')) return 'audio/ogg; codecs="opus"';
+        if (MediaSource.isTypeSupported('audio/webm; codecs="opus"')) return 'audio/webm; codecs="opus"';
+      } catch (e) { /* ignore */ }
+      return null;
+    })();
+    var useMSE = (function () {
+      try {
+        var p = new URLSearchParams(location.search).get("mse");
+        if (p === "0" || p === "1") return p === "1" && !!MSE_TYPE;
+        return !!MSE_TYPE && !(/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
+      } catch (e) { return false; }
+    })();
+    var mseWorked = false;
+    var MSE_NEED = 1.5;              // seconds in hand a skip lands with (Safari plays on with less)
+    // When the connection breaks (a tunnel, a lift, a phone between masts) the music plays on
+    // from what's in hand while the feed quietly connects again. Icecast hands every new
+    // listener its burst (~28 s of Opus, deploy/icecast), and passes the encoder's Ogg pages
+    // through untouched, numbered: so the new connection's pages after the last one that
+    // arrived carry on exactly where it broke off, with nothing lost or played twice. Only
+    // when the break outlasted the burst (or the station restarted: a new stream) does it give
+    // up, and the watchdog reconnects as before.
+    var RESUME_QUIET_MS = 8000;      // nothing arriving for this long: the connection is dead (each new one costs a burst)
+    function feed(el, url) {
+      var ms = new MediaSource(), ctrl = null, q = [], sb = null, head = new Uint8Array(0);
+      var remux = /webm/.test(MSE_TYPE) ? OggToWebm() : null;
+      function add(bytes) { if (!remux) { q.push(bytes); return; } var w = remux.push(bytes); for (var k = 0; k < w.length; k++) q.push(w[k]); }
+      var g0 = null, offsetSet = false, started = false;
+      var serial = null, lastSeq = -1, joining = false, rest = new Uint8Array(0), quiet = 0, tries = 0, retry = 0;
+      var f = el._feed = { done: false, stopped: false, resuming: false, stop: function () {
+        if (f.stopped) return;
+        f.stopped = true;
+        clearTimeout(quiet); clearTimeout(retry);
+        try { if (ctrl) ctrl.abort(); } catch (e) { /* ignore */ }
+        try { URL.revokeObjectURL(f.url); } catch (e) { /* ignore */ }
+      }, now: function () { if (f.resuming && !f.stopped) { clearTimeout(retry); tries = 0; reopen(); } } };
+      function broke() { if (f.stopped || el._feed !== f) return; f.stop(); el.dispatchEvent(new Event("error")); }
+      el._t0 = 0;
+      el.src = f.url = URL.createObjectURL(ms);
+      function pump() {
+        if (f.stopped || !sb || sb.updating || ms.readyState !== "open" || g0 == null) return;
+        var b = el.buffered;
+        try {
+          if (!offsetSet) { sb.timestampOffset = g0; offsetSet = true; }
+          if (!started && b.length) {                                    // (from the burst's start, as streams play)
+            started = true;
+            el.currentTime = el._ct0 = b.start(0);
+          }
+          if (b.length && el.currentTime - b.start(0) > 60) { sb.remove(b.start(0), el.currentTime - 30); return; }   // (old audio out)
+          if (q.length) { sb.appendBuffer(q[0]); q.shift(); }
+        } catch (e) {
+          if (e && e.name === "QuotaExceededError" && b.length && el.currentTime - b.start(0) > 10) {
+            try { sb.remove(b.start(0), el.currentTime - 5); } catch (x) { broke(); }
+            return;
+          }
+          broke();
+        }
+      }
+      ms.addEventListener("sourceopen", function () {
+        if (f.stopped) return;
+        try {
+          sb = ms.addSourceBuffer(MSE_TYPE);
+          sb.mode = "sequence";                                          // (one after another, from g0)
+        } catch (e) { broke(); return; }
+        sb.addEventListener("updateend", pump);
+        sb.addEventListener("error", broke);
+        pump();
+      }, { once: true });
+      // whole Ogg pages out of the bytes as they come; each new one of this stream goes in
+      // (a reconnection starts with the stream's header pages and a burst that mostly arrived
+      // already: those are skipped by their page number). false: it can't carry on.
+      function pages(bytes) {
+        var b = new Uint8Array(rest.length + bytes.length); b.set(rest); b.set(bytes, rest.length);
+        var i = 0, ok = true;
+        while (i + 27 <= b.length) {
+          if (b[i] !== 79 || b[i + 1] !== 103 || b[i + 2] !== 103 || b[i + 3] !== 83) { i++; continue; }   // "OggS"
+          var n = b[i + 26], body = i + 27 + n, size = 0;
+          if (body > b.length) break;
+          for (var k = 0; k < n; k++) size += b[i + 27 + k];
+          if (body + size > b.length) break;
+          var sn = (b[i + 14] | b[i + 15] << 8 | b[i + 16] << 16 | b[i + 17] << 24) >>> 0;
+          var seq = (b[i + 18] | b[i + 19] << 8 | b[i + 20] << 16 | b[i + 21] << 24) >>> 0;
+          if (serial == null) serial = sn;
+          if (sn !== serial) { ok = false; break; }                      // (a new stream: the station restarted)
+          if (seq > lastSeq) {
+            if (joining && seq !== lastSeq + 1) { ok = false; break; }   // (pages missing: the break outlasted the burst)
+            joining = false; lastSeq = seq;
+            add(b.subarray(i, body + size).slice());
+          }
+          i = body + size;
+        }
+        rest = b.slice(i);
+        return ok;
+      }
+      function giveUp(why) {
+        f.resuming = false; f.done = true; f.end = why;
+        try { if (ctrl) ctrl.abort(); } catch (e) { /* ignore */ }
+        emit("resumed", { ok: false, why: why, tries: tries });
+      }
+      function lost(why) {                                               // the connection ended: connect again
+        if (f.stopped || el._feed !== f) return;
+        clearTimeout(quiet);
+        try { if (ctrl) ctrl.abort(); } catch (e) { /* ignore */ }
+        if (g0 == null) { broke(); return; }                             // (never got going: as any failed start)
+        if (!f.resuming) {
+          f.resuming = true; f.lostAt = Date.now(); f.end = why; tries = 0;
+          emit("resuming", { how: !navigator.onLine ? "offline" : why, ahead: Math.round(ahead(el)) });
+        }
+        clearTimeout(retry);
+        retry = setTimeout(reopen, Math.min(3000, 400 + tries * 600));
+      }
+      function reopen() {
+        if (f.stopped || el._feed !== f) return;
+        tries++;
+        rest = new Uint8Array(0); joining = true;
+        connectFeed(url.replace(/([?&]t=)\d+/, "$1" + Date.now()));
+      }
+      function connectFeed(u) {
+        var my = ctrl = new AbortController(), resumed = !f.resuming;
+        function alive() {                                               // (a stalled connection never errors by itself)
+          clearTimeout(quiet);
+          quiet = setTimeout(function () { if (ctrl === my) lost("network"); }, RESUME_QUIET_MS);
+        }
+        alive();
+        fetch(u, { cache: "no-store", signal: my.signal }).then(function (res) {
+          if (ctrl !== my || f.stopped) return;
+          if (!res.ok || !res.body || !res.body.getReader) { if (g0 == null) broke(); else lost("server"); return; }
+          var rd = res.body.getReader();
+          (function more() {
+            rd.read().then(function (r) {
+              if (f.stopped || ctrl !== my) return;
+              if (r.done) { lost("server"); return; }
+              alive();
+              if (g0 == null) {
+                var b = new Uint8Array(head.length + r.value.length);
+                b.set(head); b.set(r.value, head.length); head = b;
+                var g = firstPage(head);
+                if (g === undefined) { if (head.length > 262144) broke(); else more(); return; }
+                g0 = g; pages(head); head = null;
+                // (what loadedmetadata says for a stream the browser fetches itself)
+                var nowS = Date.now() / 1000, info = streamInfo(url);
+                el._t0 = el._req && srv.rtt < 5 ? Math.min(nowS, el._req + srv.rtt / 2) : nowS;
+                el._ogg = true; el._kbit = info.kbit; el._burstBytes = info.bytes; el._burst = info.burst;
+                el._edge0 = edgeOf(el); el._ct0 = g0;
+              } else {
+                var had = lastSeq;
+                if (!pages(r.value)) { giveUp(f.end === "server" ? "server" : "gap"); return; }
+                if (!resumed && lastSeq > had) {                         // (carrying on: the music never stopped)
+                  resumed = true; f.resuming = false;
+                  emit("resumed", { ok: true, ms: Date.now() - f.lostAt, tries: tries });
+                }
+              }
+              el.dispatchEvent(new Event("progress"));
+              pump();
+              more();
+            }, function () { if (ctrl === my) lost("network"); });       // (the connection broke)
+          })();
+        }, function () { if (ctrl === my) { if (g0 == null) broke(); else lost("network"); } });
+      }
+      connectFeed(url);
+    }
+
+    // How far behind this stream's newest audio the playhead is: what has arrived here and
+    // not been played yet (seconds), or -1 if unknown
+    function lag(el) {
+      var h = heardDue(el);
+      if (h == null) return -1;
+      var v = Date.now() / 1000 + edgeOf(el) - h;
+      return v > 0 && v < 60 ? v : -1;
+    }
+    // How much must be in hand for the music to keep flowing. Chrome reads a stream 32 KB at
+    // a time and stalls unless it has a whole 32 KB beyond what's playing: ~2 s of MP3 HQ,
+    // ~4 s of Opus HQ (more in its quiet parts), ~8 s of Saver. Skips landing with less
+    // stuttered 2-3 s into the new song.
+    function safeLag(el) {
+      if (el && el._feed) return MSE_NEED;
+      if (!el || !el._kbit) return 3;
+      var bps = el._kbit * 125;                                       // bytes per second
+      if (onClock(el)) {                                              // (Opus: what it really is now)
+        var dur = el._t0 + el._edge0 - (srv.clock + srv.off + el._ct0);
+        if (dur > 2 && dur < 40) bps = el._burstBytes / dur;
+      }
+      return Math.min(14, 32768 / bps * 1.08 + 0.6);
+    }
+
+    function startKeep() { if (keep.paused) { var p = keep.play(); if (p && p.catch) p.catch(function () {}); } }
+    function stopKeep() { if (!keep.paused) keep.pause(); }
+
+    // iOS needs each element started once inside a tap; Chrome doesn't care.
+    function unlock() {
+      if (unlocked) return;
+      unlocked = true;
+      startKeep();
+      var el = cur;               // the first connection goes to the other element
+      if (!el.getAttribute("src")) {
+        el.muted = true;
+        el.src = keep.src;
+        var p = el.play();
+        var done = function () { el.muted = false; if (el.src === keep.src) release(el); };
+        if (p && p.then) p.then(done, done); else done();
+      }
+    }
+
+    function clearHold() {
+      if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+      held = null;
+    }
+
+    function resetWatch() {
+      var now = Date.now();
+      lastTime = 0; lastAdvance = now; lastBufEnd = 0; lastGrow = now;
+      bufDelay = burstSeconds();         // a new connection starts with Icecast's burst
+    }
+
+    function connect(reason) {
+      if (weak.op) { clearInterval(weak.jt); weak.jt = 0; if (weak.op !== cur) release(weak.op); weak.op = null; }
+      interrupted = 0; clearTimeout(intTimer);
+      var my = ++gen;
+      connecting = true;
+      clearHold();
+      if (!audible(cur)) { startKeep(); emit("state", "connecting"); }
+      emit("connecting", reason);
+      // After our own skip the old source needs a moment to drop off the mount
+      setTimeout(function () { attempt(my, reason, 0); }, reason === "skip" ? 350 : 0);
+    }
+
+    // Head start: when a finger (or mouse button) goes down on Play, start downloading the
+    // stream straight away. Playing has to wait for the tap to finish (browsers only allow
+    // sound then), but by that time the connection is open and audio is arriving.
+    var warmEl = null, warmAt = 0, warmTimer = 0;
+    function warm() {
+      if (wanted || warmEl || !navigator.onLine) return;
+      var el = nxt;
+      if (el === cur) return;
+      release(el);
+      el.preload = "auto";
+      el.volume = 1;
+      openStream(el, streamUrl());
+      if (!el._feed) { try { el.load(); } catch (e) { /* ignore */ } }
+      warmEl = el; warmAt = Date.now();
+      clearTimeout(warmTimer);
+      warmTimer = setTimeout(function () {           // pressed but never tapped (e.g. a scroll)
+        if (warmEl && !wanted) { release(warmEl); }
+        warmEl = null;
+      }, 4000);
+    }
+
+    function attempt(my, reason, n) {
+      if (my !== gen || !wanted) return;
+      var el = nxt;
+      if (el === cur) return;
+      var warmed = warmEl === el && n === 0 && Date.now() - warmAt < 4000 && !!el.getAttribute("src");
+      warmEl = null; clearTimeout(warmTimer);
+      // (stop and play again quickly: an older try on this same element may still answer
+      // later; it must leave the element alone, it belongs to this try now)
+      el._try = my;
+      if (!warmed) {
+        release(el);
+        el.preload = "auto";
+        el.volume = 1;
+        openStream(el, streamUrl());
+      }
+
+      // Patient with a slow line (a VPN from Iran can take well over 9 s to bring in the first
+      // few seconds): while data keeps arriving it waits up to 30 s; only 9 s with nothing
+      // arriving counts as a failure. (Hanging up on a stream that's still coming in and
+      // starting again from nothing is how a slow line used to never play at all.)
+      var settled = false, began = Date.now(), lastData = began;
+      function onData() { lastData = Date.now(); }
+      function check() {
+        var now = Date.now();
+        if (now - lastData < 9000 && now - began < 30000) { timer = setTimeout(check, Math.max(500, 9000 - (now - lastData))); return; }
+        fail("timeout");
+      }
+      var timer = setTimeout(check, 9000);
+      el.addEventListener("progress", onData);
+      function cleanup() { clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
+      function ok() {
+        if (settled) return; settled = true; cleanup();
+        if (my !== gen) { if (el._try === my) release(el); return; }
+        ready(my, el, reason);
+      }
+      function bad() { fail("error"); }
+      function fail(why) {
+        if (settled) return; settled = true; cleanup();
+        if (el._try === my) release(el);
+        if (my !== gen || !wanted) return;
+        // The Saver stream isn't on this server (yet): use HQ instead of failing
+        if (lite() && !liteWorked && n + 1 >= 3) {
+          quality = "high";
+          emit("quality", { q: quality, fallback: true });
+        }
+        // Opus never played on this device and keeps failing: fall back to MP3 for good
+        // Fed in and never worked here: let the browser fetch the stream itself again
+        if (useMSE && !mseWorked && n + 1 >= 3) useMSE = false;
+        if (useOpus && !opusWorked && n + 1 >= 3) {
+          useOpus = false;
+          emit("codec", "mp3");
+        }
+        if (!navigator.onLine) { connecting = false; emit("state", "offline"); return; }
+        // Nothing has played yet and HQ keeps timing out: start on Saver (half the data). It
+        // goes back up to HQ by itself once the line has been steady (weak.tick).
+        if (why === "timeout" && !everPlayed && quality === "high" && prefer === "high" && !weak.low && n + 1 >= 2) {
+          weak.low = true; weak.downAt = Date.now();
+          quality = "saver";
+          emit("quality", { q: quality, auto: true });
+          emit("autoq", { q: "saver", why: "slow" });
+        }
+        // A short 404 between tracks is normal; only a long run of failures means this route is
+        // blocked. Before anything has played here, three failures are enough: the route is
+        // most likely shut (e.g. a VPN reaching a relay in Iran that refuses foreign addresses).
+        // (The list, not CONFIG.HOSTS: the page's own address is added to it, so a relay page
+        // has the main server to fall back to even though CONFIG lists only one.)
+        var tries = n + 1;
+        if (hosts.count() > 1 && (playedHere ? tries >= 8 && tries % 4 === 0 : tries % 3 === 0)) { playedHere = false; emit("host", hosts.next()); }
+        emit("retry", { n: n + 1, why: why, reason: reason });
+        // Between tracks the mount is gone for under a second: poll quickly for ~2 s, then back off
+        var delay = n < 6 ? 300 : Math.min(500 * Math.pow(2, n - 6), 4000);
+        setTimeout(function () { attempt(my, reason, n + 1); }, delay);
+      }
+      el.addEventListener("canplay", ok);
+      el.addEventListener("error", bad);
+      if (!warmed && !el._feed) el.load();
+      else if (el.error) bad();
+      else if (el.readyState >= 3) ok();             // already had enough while the finger was down
+    }
+
+    function ready(my, el, reason) {
+      var old = cur;
+      var waitForTail = reason === "source-closed" && audible(old);
+      if (!waitForTail) { promote(my, el, old); return; }
+
+      // The old connection still has a few seconds buffered: let it play out, then fade.
+      held = { my: my, el: el };
+      var started = Date.now();
+      var endAtStart = bufferedEnd(old);
+      holdTimer = setInterval(function () {
+        if (!held || held.my !== gen) { clearHold(); return; }
+        if (bufferedEnd(old) > endAtStart + 0.75) {
+          // False alarm: the old stream is still flowing. Drop the spare connection.
+          clearHold(); release(el); connecting = false; resetWatch(); return;
+        }
+        if (!audible(old) || ahead(old) <= CONFIG.CROSSFADE_MS / 1000 + 0.15 || Date.now() - started > 15000) {
+          var h = held; clearHold(); promote(h.my, h.el, old);
+        }
+      }, 150);
+    }
+
+    // Music coming in under the tuning sound starts quiet and swells (see the tuner);
+    // browsers that won't change an element's volume (iPhone) just start at full.
+    var soft = false, volTimer = 0;
+    // A skip's tail: the old song is turned down to a whisper under the tuning sound, never
+    // muted: Chrome on Android pauses a muted stream in the background, and the page then
+    // stays silent until it's opened. The whisper is far below hearing under the tuning sound
+    // and still counts as playing, so a skip works the same with the screen on or off.
+    // Browsers that won't change an element's volume (iPhone) mute it instead.
+    var WHISPER = 0.003, ducked = false;
+    function skipDuck(on, ms) {
+      ducked = !!on;
+      if (!cur.getAttribute("src")) return;
+      if (canFade) {
+        try { cur.muted = false; } catch (e) { /* ignore */ }
+        // (down at once: the run through the tail may begin straight away, and a stream
+        // that's heard must never change speed; back up gently)
+        if (on) { clearInterval(volTimer); volTimer = 0; try { cur.volume = WHISPER; } catch (e) { /* ignore */ } }
+        else rampVol(cur, cur.volume, 1, ms || 300);
+      } else { try { cur.muted = !!on; } catch (e) { /* ignore */ } }
+    }
+    function rampVol(el, from, to, ms) {
+      if (!canFade) return;
+      clearInterval(volTimer);
+      var s = performance.now();
+      try { el.volume = from; } catch (e) { /* ignore */ }
+      volTimer = setInterval(function () {
+        var k = clamp((performance.now() - s) / ms, 0, 1), e = k * k * (3 - 2 * k);
+        try { el.volume = from + (to - from) * e; } catch (x) { /* ignore */ }
+        if (k >= 1) { clearInterval(volTimer); volTimer = 0; }
+      }, 30);
+    }
+
+    function promote(my, el, old) {
+      if (my !== gen || !wanted) { release(el); return; }
+      if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; fadeEnd = null; }
+      var fade = canFade && audible(old) && !ducked;
+      cur = el; nxt = old;
+      clearInterval(volTimer); volTimer = 0;
+      el.muted = ducked && !canFade;
+      el.volume = ducked ? (canFade ? WHISPER : 1) : fade ? 0 : (soft && canFade ? 0.15 : 1);   // (mid-skip: stays down)
+      var p = el.play(), settled = false;
+      // The phone may neither start the sound nor refuse it (during a phone call, some just
+      // never answer). Waiting on that left the player stuck "connecting", and the next tap
+      // on Play stopped it instead of playing. Give up after a while; the next tap starts again.
+      var guard = setTimeout(function () {
+        if (settled || my !== gen) return;
+        settled = true;
+        cur = old; nxt = el; release(el);
+        stop(); emit("blocked");
+      }, 6000);
+      Promise.resolve(p).then(function () {
+        if (settled || my !== gen) return;
+        settled = true; clearTimeout(guard);
+        connecting = false;
+        if (weak.low && !everPlayed) weak.downAt = Date.now();     // (started low: steady time counts from here)
+        playedHere = true; everPlayed = true;
+        if (useOpus && !opusWorked) { opusWorked = true; emit("codec", "opus"); }
+        if (el._feed) mseWorked = true;
+        if (lite()) liteWorked = true;
+        resetWatch();
+        stopKeep();
+        starving = false;
+        if (fade) crossfade(old, el); else release(old);
+        emit("state", "live");
+        emit("track");
+      }).catch(function (err) {
+        if (settled || my !== gen) return;
+        settled = true; clearTimeout(guard);
+        cur = old; nxt = el; release(el);
+        if (err && err.name === "NotAllowedError") { stop(); emit("blocked"); }
+        else { connecting = false; connect("error"); }
+      });
+    }
+
+    // ms: how long (a skip's new song: CROSSFADE_MS; HQ <-> Saver: longer, see retune). Eased
+    // at both ends; the two levels always add up to one, which is right for two streams of the
+    // same music lined up to the sample (it never dips or swells in the middle).
+    var fadeEnd = null;
+    function crossfade(from, to, ms) {
+      var start = performance.now(), D = ms || CONFIG.CROSSFADE_MS;
+      fadeEnd = function () { clearInterval(fadeTimer); fadeTimer = null; fadeEnd = null; to.volume = 1; release(from); };
+      fadeTimer = setInterval(function () {
+        var k = clamp((performance.now() - start) / D, 0, 1);
+        k = k * k * (3 - 2 * k);
+        to.volume = k;
+        from.volume = 1 - k;
+        if (k >= 1) fadeEnd();
+      }, 30);
+    }
+    // A skip or a switch borrows the spare element: if it's still fading out, finish that
+    // first (the fade's end used to let go of it, now the skip's stream, mid-skip)
+    function endFade() { if (fadeEnd) fadeEnd(); }
+
+    function curDown(reason) {
+      if (held) { var h = held; clearHold(); promote(h.my, h.el, cur); return; }
+      if (connecting) { startKeep(); emit("state", "connecting"); return; }
+      connect(reason);
+    }
+
+    // Detects a stalled stream, and a source that closed. When the server ends a track the
+    // download finishes (networkState goes IDLE) while 1-3 s of audio is still buffered,
+    // which is enough time to open the next connection before anything goes quiet.
+    // (Chrome only updates the buffered range in ~2 s steps, so it can't be used for this.)
+    setInterval(function () {
+      if (!wanted || connecting || held || !cur.getAttribute("src") || cur.paused) return;
+      var now = Date.now();
+      var t = cur.currentTime;
+      if (t > lastTime + 0.05) { lastTime = t; lastAdvance = now; starve(false); }
+      else if (rushTimer) { /* (creeping up to the new song after a skip, under the tuning sound) */ }
+      else if (now - lastAdvance > 6000) { connect("stall"); return; }
+      else if (now - lastAdvance > 700) starve(true);          // nothing heard for a moment
+      // The download really ended only if the browser has stopped receiving AND nothing new
+      // has arrived for a while AND what's left is running out. (Firefox and Safari also go
+      // "idle" when they simply pause downloading because their buffer is full; reconnecting
+      // then jumped the music a few seconds ahead, which sounded like the song cutting off.)
+      var be = bufferedEnd(cur);
+      if (be > lastBufEnd + 0.05) { lastBufEnd = be; lastGrow = now; }
+      if ((cur._feed ? cur._feed.done : cur.networkState === 1 /* NETWORK_IDLE */) && now - lastGrow > 4000 && ahead(cur) < 2.5) connect("source-closed");
+      // How far behind live we are: what's buffered but not played yet. Chrome updates the
+      // buffered range in steps, so smooth it; ignore nonsense from browsers that report none.
+      var a = lag(cur);
+      if (a >= 0) bufDelay += (a - bufDelay) * 0.3;           // (exact, so it can follow closely)
+      else if (bufferedEnd(cur) > 0 && (a = ahead(cur)) < 60) bufDelay += (a - bufDelay) * 0.08;
+      // (No speeding up to catch up: browsers report a live stream's buffer in rough
+      // steps, so it kept switching speed, and every switch made the sound drop out.)
+    }, 300);
+
+    // After a skip: what's still buffered here is the old song's tail, muted under the tuning
+    // sound. Run through it at whatever speed brings the playhead to the new song's first
+    // sound (`at`: that moment on this device's clock) just as enough of the new song has
+    // arrived to play on without stalling (safeLag), then `done`. That's usually faster than
+    // normal; straight after another skip there's little in hand and it runs slower instead
+    // (muted, so the speed can't be heard). Players that won't change speed just play it out.
+    // Safari won't change the speed of a stream (asked for 2x, it plays on at 1x), so there the
+    // skip seeks instead: straight to the new song's first sound, as soon as Safari has a little
+    // of it. Safari then holds the music, silently and under the tuning sound, until it has
+    // ~5 s in hand, and goes on by itself the moment it does: the skip lands when the music
+    // moves again. (Waiting for Safari's own "buffered" to show the 5 s first cost 2-3 s more:
+    // it lags what has arrived and moves in 2 s steps.)
+    var rateWorks = true, SEEK_NEED = 1, seekLead = 0.05;
+    var rushTimer = 0;
+    function rush(at, done, waited) {
+      clearInterval(rushTimer); rushTimer = 0;
+      if (synced && syncing()) {                     // (everyone jumps at the cut: land then)
+        var ms = Math.max(0, (at - Date.now() / 1000) * 1000);
+        rushTimer = setTimeout(function () { rushTimer = 0; done(); }, ms);
+        return ms / 1000;
+      }
+      var el = cur, t0 = Date.now(), finished = false;
+      function finish() {
+        if (finished) return;
+        finished = true;
+        clearInterval(rushTimer); rushTimer = 0;
+        try { el.playbackRate = 1; } catch (e) { /* ignore */ }
+        var l = lag(el);
+        if (l >= 0) bufDelay = l;                                        // (we're nearer live now)
+        hc.el = null;                                                    // (and the heard-clock starts over from there)
+        done();
+      }
+      if (!audible(el)) { finish(); return 0; }
+      // (a stream that's being heard never changes speed: only one turned down for the skip.
+      // Turned back up, the old song just plays out.)
+      if (!ducked) { finish(); return 0; }
+      // the moment under the playhead, straight from the stream (see heardDue()), so it stays
+      // exact while the speed changes
+      function heard() { var h = heardDue(el); return h != null ? h : heardAt(); }
+      var need = safeLag(el);
+      var aim = at - 0.12;                                 // (a hair early: the hush between the songs)
+      var limit = Math.max(0, at - heard()) + need + 4;    // seconds; at worst
+      var probe = null, seeked = 0;
+      rushTimer = setInterval(function () {
+        if (el !== cur || !wanted || Date.now() - t0 > limit * 1000) { finish(); return; }
+        var left = aim - heard();
+        // (the side clock: Safari. Fed in: the new song may be ~28 s ahead in the buffer, too
+        // far to run up to in time even at 8x, and a fed-in stream seeks within it at once)
+        if (!rateWorks || el._feed || (el._ogg && el._g0 != null)) {
+          if (seeked) { if (el.currentTime > seeked + 0.1) finish(); return; }   // (playing on from there: landed)
+          if (left <= 0.3) { finish(); return; }
+          var to = el.currentTime + left;
+          if (bufferedEnd(el) >= to + (el._feed ? MSE_NEED : SEEK_NEED)) { try { el.currentTime = to; seeked = to; } catch (e) { finish(); } }
+          return;
+        }
+        // (does the speed take? measured over a moment of asking for well above 1x)
+        if (el.playbackRate > 1.3) {
+          if (!probe) probe = { ct: el.currentTime, t: performance.now() };
+          else if (performance.now() - probe.t > 800) {
+            var got = (el.currentTime - probe.ct) / ((performance.now() - probe.t) / 1000);
+            if (got > 0.8 && got < 1.15) { rateWorks = false; setRate(el, 1); return; }   // (1x: ignored; ~0 is a stall, not this)
+            probe = null;
+          }
+        } else probe = null;
+        var have = lag(el);
+        if (have < 0) have = ahead(el);
+        if (left <= 0.02 && have >= need - 0.1) { finish(); return; }
+        // play `left` seconds in the time it takes `have` to grow to `need` on landing:
+        // rate r gets there in left/r s, by which time have + left/r - left has arrived
+        var rate = Math.max(0.1, Math.min(8, Math.max(0, left) / Math.max(0.05, left + need - have)));
+        try { if (Math.abs(el.playbackRate - rate) > 0.05) el.playbackRate = rate; } catch (e) { /* ignore */ }
+      }, 50);
+      return limit;
+    }
+
+    function setRate(el, r) { try { if (Math.abs(el.playbackRate - r) > 0.004) el.playbackRate = r; } catch (e) { /* ignore */ } }
+
+    // ---- A weak connection: down to Saver by itself, and back to HQ once the data has flowed
+    // steadily for 10 s. Both are Opus on the encoder's clock, so the new stream is lined up
+    // with the one playing to the hundredth of a second and crossfaded in (as a skip lands):
+    // no jump, no gap. (MP3, or a browser without that clock: a plain crossfade.)
+    // Only while the listener has HQ chosen; picking Saver or HQ by hand turns it off.
+    var weak = {
+      low: startLow, stalls: [], last: 0, downAt: 0, upAt: 0, need: startLow ? 20000 : 10000, flaps: 0, op: null, jt: 0,
+      busy: function () { return !wanted || connecting || held || !!rushTimer || !!weak.op || !audible(cur); },
+      stalled: function (ms) {
+        var now = Date.now();
+        if (weak.busy() && !weak.low) return;
+        weak.last = now;
+        weak.stalls = weak.stalls.filter(function (t) { return now - t < 60000; }).concat([now]);
+        if (!weak.low && prefer === "high" && quality === "high" && (ms >= 2000 || weak.stalls.length >= 2)) weak.down("stalls");
+      },
+      down: function (why) {
+        if (weak.busy()) return;
+        var now = Date.now();
+        // (coming back down soon after going up: wait longer before trying again)
+        if (weak.upAt && now - weak.upAt < 60000) weak.need = Math.min(120000, weak.need * 3);
+        weak.low = true; weak.downAt = now; weak.stalls = [];
+        retune(true);
+        emit("autoq", { q: "saver", why: why });
+      },
+      tick: function () {
+        var now = Date.now();
+        if (!weak.low) { if (now - weak.upAt > 600000) weak.need = 10000; return; }
+        if (prefer !== "high") { weak.low = false; return; }
+        if (weak.busy() || now - Math.max(weak.last, weak.downAt) < weak.need) return;
+        // (not in the background: the trial's second stream starved the one playing)
+        if (document.hidden) return;
+        var net = navigator.connection;
+        if (net && ((net.downlink && net.downlink < 0.35) || /(^|-)2g$/.test(net.effectiveType || ""))) return;
+        weak.low = false; weak.upAt = now;
+        retune(false);
+        emit("autoq", { q: "high" });
+      }
+    };
+    setInterval(weak.tick, 1000);
+    if (navigator.connection && navigator.connection.addEventListener) {
+      navigator.connection.addEventListener("change", function () {
+        var net = navigator.connection;
+        if (!weak.low && prefer === "high" && /(^|-)2g$/.test(net.effectiveType || "")) weak.down("network");
+      });
+    }
+    // switch HQ <-> Saver keeping exactly the moment that's playing
+    // (byHand: the listener tapped the chip; otherwise the weak-connection switch)
+    function retune(small, byHand) {
+      quality = small ? "saver" : "high";
+      emit("quality", byHand ? { q: quality } : { q: quality, auto: true });
+      if (!useOpus || !cur._ogg || !hasClock(cur) || !audible(cur)) { connect("quality"); return; }
+      endFade();
+      var op = nxt;
+      if (op === cur) { connect("quality"); return; }
+      setRate(cur, 1);
+      release(op);
+      op.preload = "auto"; op.muted = true; op.volume = 1;
+      openStream(op, streamUrl());
+      var my = gen, t0 = Date.now(), ok = 0;
+      weak.op = op;
+      var p = op.play();
+      if (p && p.catch) p.catch(function () { if (weak.op === op) fail(); });
+      function fail() { clearInterval(weak.jt); weak.jt = 0; weak.op = null; if (op !== cur) release(op); if (my === gen && wanted) connect("quality"); }
+      function swap() {
+        clearInterval(weak.jt); weak.jt = 0; weak.op = null;
+        var old = cur;
+        cur = op; nxt = old;
+        var fade = canFade && audible(old);
+        if (fade) op.volume = 0;
+        op.muted = old.muted;
+        if (fade) crossfade(old, op, QUALITY_FADE_MS); else release(old);
+        var l = lag(op);
+        if (l >= 0) bufDelay = l;
+        hc.el = null;
+        lastTime = 0; lastAdvance = Date.now(); lastBufEnd = 0; lastGrow = Date.now();
+        if (lite()) liteWorked = true;
+      }
+      var seekAt = 0, seekCt = 0, hist = [];
+      clearInterval(weak.jt);
+      weak.jt = setInterval(function () {
+        if (my !== gen || !wanted || weak.op !== op) { clearInterval(weak.jt); weak.jt = 0; if (weak.op === op) weak.op = null; if (op !== cur) release(op); return; }
+        if (op.error || Date.now() - t0 > 15000) { fail(); return; }
+        var hc0 = heardDue(cur), ho = heardDue(op);
+        if (hc0 == null || ho == null || op.readyState < 2 || !hasClock(op)) return;
+        var d = hc0 - ho;
+        if (!onClock(op)) {
+          // (Safari won't change speed: it's lined up by seeking instead. Ahead of the music, it
+          // waits paused until the music gets there; then it jumps to the very moment that's
+          // playing, within the burst it already has. Safari's playhead moves in steps of up
+          // to 0.4 s and a reading is only ever late, so where each one really is: the latest
+          // of the last second's readings)
+          var nowS = Date.now() / 1000;
+          hist.push([nowS, hc0 - nowS, ho - nowS]);
+          while (nowS - hist[0][0] > 1) hist.shift();
+          var mc = -1e9, mo = -1e9;
+          hist.forEach(function (x) { mc = Math.max(mc, x[1]); mo = Math.max(mo, x[2]); });
+          var to = mc + nowS - (srv.clock + srv.off + op._g0);         // (op's time for what's playing)
+          function seekTo() {
+            try { op.currentTime = to + seekLead; } catch (e) { fail(); return; }
+            seekAt = Date.now(); hist = []; seekCt = op.currentTime;
+            if (op.paused) { var ps = op.play(); if (ps && ps.catch) ps.catch(function () {}); }
+          }
+          if (Date.now() - seekAt < 1100) return;                       // (a second of readings after a seek)
+          if (to < 0.05) {
+            if (!op.paused) { op.pause(); t0 = Date.now() + (-to) * 1000; }
+            return;
+          }
+          if (op.paused) { seekTo(); return; }
+          if (nowS - hist[0][0] < 0.8 || op.currentTime < seekCt + 0.5) return;   // (or Safari's holding it: see SEEK_NEED)
+          var dd = mc - mo;                                              // + : the new one is behind
+          if (Math.abs(dd) <= 0.03 || ++ok > 4) { swap(); return; }    // (lined up, or as near as it gets)
+          if (Math.abs(dd) < 0.3) seekLead = clamp(seekLead + dd, 0, 0.3);   // (Safari's own delay in a seek)
+          seekTo();
+          return;
+        }
+        // the new stream is ahead of what's playing (Saver runs further behind live than HQ's
+        // burst reaches back): it waits, paused and muted, until the music gets there
+        if (d < -0.6) {
+          if (!op.paused) { op.pause(); t0 = Date.now() + (-d) * 1000; }
+          return;
+        }
+        if (op.paused) { var pp = op.play(); if (pp && pp.catch) pp.catch(function () {}); return; }
+        var near = 0.006;
+        // (fed in, the new stream starts ~28 s back, at its burst's start: further behind than
+        // the music after a skip. It jumps ahead within what it has, then lines up as below)
+        if (op._feed && d > 1 && bufferedEnd(op) > op.currentTime + d + 1) {
+          try { op.currentTime += d; } catch (e) { /* ignore */ }
+          hist = []; ok = 0;
+          return;
+        }
+        if (Math.abs(d) < near) {
+          setRate(op, 1);
+          if (++ok >= 6) swap();
+          return;
+        }
+        ok = 0;
+        setRate(op, clamp(1 + d * 2.5, 0.5, 4));
+      }, 50);
+    }
+
+    function play() {
+      if (wanted) {                    // interrupted by the phone: back on air
+        if (interrupted && !connecting) connect("resume");
+        return;
+      }
+      wanted = true;
+      unlock();
+      if (!navigator.onLine) { emit("state", "offline"); return; }
+      connect("start");
+    }
+
+    function stop() {
+      wanted = false;
+      interrupted = 0; clearTimeout(intTimer);
+      gen++;
+      clearInterval(volTimer); volTimer = 0;
+      starving = false;
+      connecting = false;
+      clearHold();
+      if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; fadeEnd = null; }
+      release(cur); release(nxt);
+      stopKeep();
+      emit("state", "idle");
+    }
+
+    document.addEventListener("visibilitychange", function () {
+      // (a skip carries on in the background: nothing in it is muted, see skipDuck)
+      if (document.hidden && wanted) {
+        try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
+      }
+      if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
+    });
+    window.addEventListener("online", function () {
+      // (fed in and still playing from the buffer: it reconnects right away and carries on)
+      if (wanted && cur._feed && cur._feed.resuming && audible(cur) && ahead(cur) > 1) cur._feed.now();
+      else if (wanted && !connecting) connect("online");
+      emit("online");
+    });
+    window.addEventListener("offline", function () { emit("offline"); });
+
+    return {
+      on: on,
+      play: play,
+      stop: stop,
+      toggle: function () { if (wanted && !interrupted) stop(); else play(); },
+      warm: warm,
+      skip: function () { if (wanted && !CONFIG.CONTINUOUS_STREAM) connect("skip"); },
+      rush: rush,
+      // what the server said about its streams (see srv), and its clock against ours (see
+      // clockSample)
+      server: function (d, tSend, tRecv) {
+        if (d.edge && typeof d.edge.mp3 === "number" && typeof d.edge.opus === "number") srv.edge = d.edge;
+        srv.clock = typeof d.clock === "number" ? d.clock : null;
+        srv.sync = d.sync && typeof d.sync.lead === "number" && Array.isArray(d.sync.cuts) ? d.sync : null;   // (with the clock: they go together)
+        if (typeof d.now !== "number" || !(tRecv >= tSend)) return;
+        clockSample((tSend + tRecv) / 2 - d.now, tRecv - tSend, tRecv);
+      },
+      toDevice: function (t) { return t + srv.off; },
+      dbg: function () { var el = cur; return { sp: streamPos(el), target: srv.sync && srv.clock != null ? syncTarget() : null, synced: synced, lag: lag(el), safe: safeLag(el), onClock: onClock(el), ct0: el._ct0, ct: el.currentTime, edge0: el._edge0, burst: el._burst, srv: srv, delay: CONFIG.SERVER_DELAY_S, src: el.src, rate: el.playbackRate}; },
+      isOn: function () { return wanted; },
+      isPaused: function () { return !!interrupted || !audible(cur); },
+      opus: function () { return useOpus; },
+      // Seconds between a moment being due on the server and this listener hearing it:
+      // this browser's buffer (smoothed, see the watchdog) less the stream's edge
+      latency: function () { return synced && syncing() ? 0 : bufDelay - edgeOf(cur); },
+      // everyone plays the same moment (see sync): a skip lands by itself, on the cut
+      syncOn: function () { return !!srv.sync; },
+      // the moment this listener is hearing now, as a time on this device's clock (seconds)
+      heardAt: heardAt,
+      // the tuner: start the next stream quietly / swell it up / dip it under the static
+      setSoft: function (on) { soft = !!on; },
+      // silence the stream at once / bring it back (works on iPhone too, unlike volume)
+      mute: function (on) { try { cur.muted = !!on || (ducked && !canFade); } catch (e) { /* ignore */ } },
+      swell: function (ms) { if (audible(cur) && !ducked) rampVol(cur, Math.min(cur.volume, 0.15), 1, ms); },
+      skipDuck: skipDuck,
+      quality: function () { return quality; },
+      autoSaver: function () { return weak.low; },
+      // Switch quality; while playing, the new stream crossfades in over the old one
+      setQuality: function (q) {
+        q = q === "saver" ? "saver" : "high";
+        store.set("raadio.quality", q);
+        prefer = q; weak.low = false;
+        if (q === quality) { emit("quality", { q: q }); return; }
+        liteWorked = false;
+        // Playing: the same seamless switch the weak-connection one uses (the new stream is
+        // lined up with this one and faded in under it), not a reconnect with a gap
+        if (wanted && !connecting && !held && audible(cur)) {
+          if (weak.op) { clearInterval(weak.jt); weak.jt = 0; if (weak.op !== cur) release(weak.op); weak.op = null; }
+          retune(q === "saver", true);
+          return;
+        }
+        quality = q;
+        emit("quality", { q: q });
+        if (wanted) connect("quality");
+      }
+    };
+  })();
+  window.raadioStream = { dbg: engine.dbg };   // (what the player knows about the stream, for checking)
+

@@ -97,7 +97,7 @@ studio's Rotation tile (`POST /api/curator/tracks/{id}` with `{"tier": "star" | 
 A dislike is the skip vote: enough of them and the song fades out and the next one starts. The
 vote's reply says when (`lands_at`), and the player plays a tuning sound until then, the same
 with the screen on or off, landing no sooner than 5 s after the press (`SKIP_LANDS_MS` in
-`web/script.js`): measured 5.2 s to full volume in Chrome, Safari and Firefox alike. The player
+`player/01-basics.js`): measured 5.2 s to full volume in Chrome, Safari and Firefox alike. The player
 feeds the stream in itself through Media Source, repackaging the Ogg Opus as WebM for Chrome and
 Firefox (`OggToWebm`, no re-encoding), so it can land a skip as soon as it chooses. A song that ends on its own blends into the next: the last 5 s of one and the
 first 5 s of the next are cut, and the two overlap for 5 s (`BLEND` in the controller; songs
@@ -158,10 +158,11 @@ docker compose ps             # both should say "healthy" after about 30 s
 
 The containers listen only on 127.0.0.1 (Icecast on 8000, API on 8080). Put Nginx in front of
 them using the files in [`deploy/nginx`](deploy/nginx). Then point `CONFIG.HOSTS` in
-`web/script.js` at your own domain, as it starts out pointing at raadio.xyz.
+`player/01-basics.js` at your own domain, as it starts out pointing at raadio.xyz.
 
 Login starts as a demo: any name and password open the studio, nothing leaves the browser and
-nothing is saved. For real accounts, set `DEMO_LOGIN: false` in `web/script.js` and create users
+nothing is saved. For real accounts, set `DEMO_LOGIN: false` in `player/01-basics.js` (then
+`python3 tools/build-player.py`) and create users
 with `controller/manage_users.py`.
 
 Only play music you have the right to broadcast. Licensing depends on your country.
@@ -170,7 +171,9 @@ Only play music you have the right to broadcast. Licensing depends on your count
 
 ```
 controller/   FastAPI app, Telegram client, FFmpeg encoder, studio and analytics
-web/          The player (PWA), with no build step
+web/          The player (PWA), served as it is: no bundler, no npm
+player/       The player's code in parts; tools/build-player.py joins them into
+              web/script.js (see player/README.md)
 deploy/       Nginx, Icecast and deployment scripts
 infra/        Terraform for the AWS server, firewall and alerts
 relay/        One-command relay server

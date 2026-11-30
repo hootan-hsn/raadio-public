@@ -1,22 +1,11 @@
 /* =====================================================================
-   Raadio front end
+   Raadio front end, built from player/*.js by tools/build-player.py:
+   edit those files, not this one, then run the tool and commit both.
    - Gapless two-element player that keeps playing with the screen off
    - Hardware / headset buttons through the Media Session API
    - Lite mode for old Android (real version read via UA Client Hints)
    - Studio: login, upload, recording and a shared calendar (controller /api/...)
-
-   What's where, by what it's for (each section starts "---------------- <name>"):
-   - Basics: Config, Small helpers, Performance mode, Server log, Theme, Hosts
-   - Listening: Audio engine (the streams, the shared clock, skips, weak lines), Tuning
-     sound, A skip, Front-face UI, Quality chip, Keep the stream for later, Skip voting
-   - The radio as an object: Wear, The radio fits the screen, Tilt the phone, Sound
-     effects, Like, Wave, Glass, Ambient, Scrolling text, The three keys
-   - The guide: Guide (first visit), Guide: tap a feature for a closer look
-   - The studio: Studio API, Schedules, "Coming up", Live chat, Dialog helpers, Auth +
-     flip, Studio, Curator tools, and the Studio: ... sections after the flamingos (tabs,
-     the bar, going live, notes)
-   - Start-up: PWA, Init
-   - Flamingos: Flamingo artwork, Flamingos on the page; and Cobwebs, last
+   What's in each part: player/README.md
    ===================================================================== */
 (function () {
   "use strict";

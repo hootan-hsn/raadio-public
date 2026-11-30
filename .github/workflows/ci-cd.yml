@@ -27,8 +27,9 @@ jobs:
           python -m py_compile controller/*.py
           ruff check --select E9,F controller/
 
-      - name: Web player (JavaScript syntax, manifest)
+      - name: Web player (built from its parts, JavaScript syntax, manifest)
         run: |
+          python tools/build-player.py --check
           node --check web/script.js
           node --check web/sw.js
           python -m json.tool web/manifest.json > /dev/null
