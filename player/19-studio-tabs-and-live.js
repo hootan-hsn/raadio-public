@@ -44,10 +44,10 @@
   var studioChrome = (function () {
     var root = $("studio"), panel = $("live-panel");
     function song() {
-      var name = $("song-name").textContent.trim(), artist = $("artist-name").textContent.trim();
+      var name = nameOf($("song-name")).trim(), artist = nameOf($("artist-name")).trim();
       var air = $("onair").textContent.trim();
-      setText($("st-now-song"), name); setText($("st-now-artist"), artist);
-      setText($("st-mini-song"), artist && artist !== name ? name + " — " + artist : name);
+      setName($("st-now-song"), name); setName($("st-now-artist"), artist);
+      setName($("st-mini-song"), artist && artist !== name ? name + " — " + artist : name);
       setText($("st-now-state"), air); setText($("st-mini-state"), air);
       var playing = ($("play-icon").getAttribute("href") || "") === "#i-pause";
       ["st-now-icon", "st-mini-icon"].forEach(function (id) { $(id).setAttribute("href", playing ? "#i-pause" : "#i-play"); });

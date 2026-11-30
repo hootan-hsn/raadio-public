@@ -53,6 +53,49 @@
   /* ---------------- Small helpers ---------------- */
   function $(id) { return document.getElementById(id); }
   function setText(el, text) { if (el && el.textContent !== text) el.textContent = text; }
+
+  // Song names typed in Unicode's "mathematical" letters (𝑶𝒏𝒆, 𝐁𝐨𝐥𝐝, 𝘚𝘢𝘯𝘴…), the way to get
+  // bold or italic into a plain-text title. Mulish has none of them, so a phone drew them in
+  // some serif. Shown here as the plain letters in the station's own font, still bold or
+  // italic. The name itself stays as written: nameOf() gives it back for copying, the tab's
+  // title and the lock screen.
+  var LETTERLIKE = "ℊℋℌℍℎℐℑℒℕℙℚℛℜℝℤℨℬℭℯℰℱℳℴ";
+  function mathStyle(cp) {                    // 1 bold, 2 italic, 3 both, 0 plain; -1 not one of them
+    if (cp === 0x210E) return 2;                                           // (italic h lives here)
+    if (cp < 0x1D400 || cp > 0x1D7FF) return LETTERLIKE.indexOf(String.fromCodePoint(cp)) >= 0 ? 0 : -1;
+    if (cp < 0x1D6A4) return [1, 2, 3, 0, 1, 0, 0, 1, 0, 1, 2, 3, 0][(cp - 0x1D400) / 52 | 0];
+    if (cp < 0x1D6A8) return 2;                                            // (dotless i and j)
+    if (cp < 0x1D7CA) return [1, 2, 3, 1, 3][(cp - 0x1D6A8) / 58 | 0];     // Greek
+    if (cp < 0x1D7CE) return 1;
+    return [1, 0, 0, 1, 0][(cp - 0x1D7CE) / 10 | 0];                       // digits
+  }
+  function setName(el, text) {
+    if (!el) return;
+    text = text || "";
+    if (el.getAttribute("data-name") === text && el.textContent) return;
+    el.setAttribute("data-name", text);
+    if (!/[\uD835]/.test(text)) { el.textContent = text; return; }
+    el.textContent = "";
+    var run = "", style = 0;
+    function flush() {
+      if (!run) return;
+      if (!style) el.appendChild(document.createTextNode(run));
+      else {
+        var s = document.createElement("span");
+        s.className = (style & 1 ? "fx-b" : "") + (style === 3 ? " " : "") + (style & 2 ? "fx-i" : "");
+        s.textContent = run; el.appendChild(s);
+      }
+      run = "";
+    }
+    Array.from(text).forEach(function (ch) {
+      var st = mathStyle(ch.codePointAt(0)), plain = st < 0 ? ch : ch.normalize("NFKC");
+      if (st < 0) st = /\s/.test(ch) && run ? style : 0;     // (a space inside a bold word run stays in it)
+      if (st !== style) { flush(); style = st; }
+      run += plain;
+    });
+    flush();
+  }
+  function nameOf(el) { return el ? (el.hasAttribute("data-name") ? el.getAttribute("data-name") : el.textContent) : ""; }
   function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
 
   var store = {
@@ -1080,7 +1123,11 @@
       }
       var timer = setTimeout(check, 9000);
       el.addEventListener("progress", onData);
-      function cleanup() { clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
+      // (back on screen or back online with this try hearing nothing: it's let go and the next
+      // one starts now, not up to 9 s later. A phone cuts a page's network in the background,
+      // and a try made then just hangs.)
+      var mine = stuckTry = function () { if (Date.now() - lastData > 2000) fail("timeout"); };
+      function cleanup() { if (stuckTry === mine) stuckTry = null; clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
         if (settled) return; settled = true; cleanup();
         if (my !== gen) { if (el._try === my) release(el); return; }
@@ -1121,7 +1168,8 @@
         if (hosts.count() > 1 && (playedHere ? tries >= 8 && tries % 4 === 0 : tries % 3 === 0)) { playedHere = false; emit("host", hosts.next()); }
         emit("retry", { n: n + 1, why: why, reason: reason });
         // Between tracks the mount is gone for under a second: poll quickly for ~2 s, then back off
-        var delay = n < 6 ? 300 : Math.min(500 * Math.pow(2, n - 6), 4000);
+        var delay = why === "timeout" && kicked ? 0 : n < 6 ? 300 : Math.min(500 * Math.pow(2, n - 6), 4000);
+        kicked = false;
         setTimeout(function () { attempt(my, reason, n + 1); }, delay);
       }
       el.addEventListener("canplay", ok);
@@ -1521,17 +1569,26 @@
       emit("state", "idle");
     }
 
+    // A reconnection hanging on a dead line: start the next try now, and a fed stream that's
+    // carrying on from its buffer reconnects now
+    var stuckTry = null, kicked = false;
+    function unstick() {
+      if (connecting && stuckTry) { kicked = true; stuckTry(); kicked = false; }
+      else if (cur._feed && cur._feed.resuming && audible(cur)) cur._feed.now();
+    }
     document.addEventListener("visibilitychange", function () {
       // (a skip carries on in the background: nothing in it is muted, see skipDuck)
       if (document.hidden && wanted) {
         try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
       }
       if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
+      else if (document.visibilityState === "visible" && wanted) unstick();
     });
     window.addEventListener("online", function () {
       // (fed in and still playing from the buffer: it reconnects right away and carries on)
       if (wanted && cur._feed && cur._feed.resuming && audible(cur) && ahead(cur) > 1) cur._feed.now();
       else if (wanted && !connecting) connect("online");
+      else if (wanted) unstick();
       emit("online");
     });
     window.addEventListener("offline", function () { emit("offline"); });
@@ -2843,8 +2900,8 @@
         var li = document.createElement("li"), t = document.createElement("span"), a = document.createElement("span"), w = document.createElement("span");
         t.className = "gh-title"; a.className = "gh-artist"; w.className = "gh-when";
         t.dir = a.dir = "auto";
-        t.textContent = it.title || "";
-        a.textContent = it.artist || "";
+        setName(t, it.title || "");
+        setName(a, it.artist || "");
         var mins = typeof it.started === "number" ? Math.max(0, Math.round((Date.now() / 1000 - engine.toDevice(it.started)) / 60)) : null;
         w.textContent = mins == null ? "" : ago(mins);
         li.appendChild(t); li.appendChild(w); li.appendChild(a);
@@ -3758,7 +3815,7 @@
     set("seekbackward", null);
     set("seekforward", null);
     set("seekto", null);
-    updateMeta(ui.songName.textContent, ui.artistName.textContent);
+    updateMeta(nameOf(ui.songName), nameOf(ui.artistName));
   }
   // The lock screen, notification and car display: the song and artist, "Raadio · Live"
   // (or the show's name) underneath, and a cover made for each song: the flamingo, the
@@ -3962,8 +4019,8 @@
         if (d.id != null) shownId = d.id;
         lastTitle = d.title || (newSong ? "Unnamed Track" : lastTitle);
         lastLive = liveNow;
-        setText(ui.songName, lastTitle);
-        setText(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
+        setName(ui.songName, lastTitle);
+        setName(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
         updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
@@ -8994,10 +9051,10 @@
   var studioChrome = (function () {
     var root = $("studio"), panel = $("live-panel");
     function song() {
-      var name = $("song-name").textContent.trim(), artist = $("artist-name").textContent.trim();
+      var name = nameOf($("song-name")).trim(), artist = nameOf($("artist-name")).trim();
       var air = $("onair").textContent.trim();
-      setText($("st-now-song"), name); setText($("st-now-artist"), artist);
-      setText($("st-mini-song"), artist && artist !== name ? name + " — " + artist : name);
+      setName($("st-now-song"), name); setName($("st-now-artist"), artist);
+      setName($("st-mini-song"), artist && artist !== name ? name + " — " + artist : name);
       setText($("st-now-state"), air); setText($("st-mini-state"), air);
       var playing = ($("play-icon").getAttribute("href") || "") === "#i-pause";
       ["st-now-icon", "st-mini-icon"].forEach(function (id) { $(id).setAttribute("href", playing ? "#i-pause" : "#i-play"); });

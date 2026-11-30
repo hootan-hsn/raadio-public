@@ -26,8 +26,8 @@
         var li = document.createElement("li"), t = document.createElement("span"), a = document.createElement("span"), w = document.createElement("span");
         t.className = "gh-title"; a.className = "gh-artist"; w.className = "gh-when";
         t.dir = a.dir = "auto";
-        t.textContent = it.title || "";
-        a.textContent = it.artist || "";
+        setName(t, it.title || "");
+        setName(a, it.artist || "");
         var mins = typeof it.started === "number" ? Math.max(0, Math.round((Date.now() / 1000 - engine.toDevice(it.started)) / 60)) : null;
         w.textContent = mins == null ? "" : ago(mins);
         li.appendChild(t); li.appendChild(w); li.appendChild(a);
@@ -941,7 +941,7 @@
     set("seekbackward", null);
     set("seekforward", null);
     set("seekto", null);
-    updateMeta(ui.songName.textContent, ui.artistName.textContent);
+    updateMeta(nameOf(ui.songName), nameOf(ui.artistName));
   }
   // The lock screen, notification and car display: the song and artist, "Raadio · Live"
   // (or the show's name) underneath, and a cover made for each song: the flamingo, the
