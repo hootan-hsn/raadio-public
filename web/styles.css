@@ -621,6 +621,11 @@ body.lite .glass-scratch { display: none; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Song names typed in Unicode's bold or italic letters: the plain letters in Mulish, still
+   bold (a step heavier than the name around them) or italic (setName, player/01-basics.js) */
+.fx-b, .fx-i { font-family: "Mulish Fancy", var(--ui); }
+.fx-b { font-weight: bolder; }
+.fx-i { font-style: italic; }
 
 /* The waveform window: sunken, light, thin bars (script.js draws them) */
 .wave {
