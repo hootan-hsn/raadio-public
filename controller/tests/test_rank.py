@@ -18,13 +18,13 @@ def song(r=0, net=0.0, plays=0.0, at=T0, star_until=None, hold_until=None):
     return dict(rank=r, net=net, plays=plays, at=at, star_until=star_until, hold_until=hold_until)
 
 
-def run(s, events, start=T0, gap=3600, voters=5):
+def run(s, events, start=T0, gap=3600, voters=5, likers=5):
     """events: "d" dislike-skip, "f" play to the end, "l" like; one every gap seconds."""
     now = start
     for e in events:
         now += gap
         add, played = {"d": (rank.DISLIKE, True), "f": (rank.FINISH, True), "l": (rank.LIKE, False)}[e]
-        s = rank.step(s, add, played, voters, now)
+        s = rank.step(s, add, played, voters, now, likers=likers)
     return s
 
 
@@ -136,3 +136,42 @@ def test_old_tiers_move_once(tmp_path):
     assert got == {1: 0, 2: 1, 3: 0, 4: -1, 5: rank.BLOCKED}
     for r, net, plays, at in rows:                             # (each just inside its tier)
         assert at == T0 and rank.rate(net, plays) == pytest.approx(rank.ENTRY[r])
+
+
+def test_one_like_doesnt_lift_a_new_song():
+    # (it used to put it straight into tier 1)
+    s = run(song(), "l", likers=1)
+    assert s["rank"] == 0
+    s = run(song(), "ll", likers=1)                  # one listener's likes on two days: still 0
+    assert s["rank"] == 0
+
+
+def test_moving_up_needs_two_listeners():
+    s = run(song(), "l", likers=2)
+    assert s["rank"] == 1
+
+
+def test_a_song_heard_to_the_end_often_still_rises_without_likes():
+    s = song()
+    for d in range(1, 120):
+        s = rank.step(s, rank.FINISH, played=True, now=T0 + d * DAY)
+    assert s["rank"] == 1
+
+
+def test_likers_counts_different_listeners(tmp_path):
+    conn = sqlite3.connect(tmp_path / "v.db")
+    conn.execute("CREATE TABLE track_stats (telegram_msg_id INTEGER PRIMARY KEY)")
+    rank.ensure_columns(conn)
+    assert rank.count_vote(conn, 7, "a", "like", now=T0)
+    assert rank.count_vote(conn, 7, "a", "like", now=T0 + DAY)
+    assert rank.likers(conn, 7, now=T0 + DAY) == 1
+    rank.count_vote(conn, 7, "b", "like", now=T0 + DAY)
+    assert rank.likers(conn, 7, now=T0 + DAY) == 2
+    assert rank.voters(conn, 7, now=T0 + DAY) == 0     # (likes aren't dislikes)
+
+
+def test_blocked_stays_blocked_whatever_listeners_do():
+    s = run(song(r=rank.BLOCKED, net=5.0, plays=3.0), "llllffffffffff", likers=9)
+    assert s["rank"] == rank.BLOCKED
+    s = rank.step(s, rank.LIKE, likers=9, now=T0 + 400 * DAY)       # (and a year on)
+    assert s["rank"] == rank.BLOCKED

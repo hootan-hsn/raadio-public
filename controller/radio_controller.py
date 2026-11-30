@@ -382,7 +382,7 @@ def record_result(msg_id, skipped, weight=1.0, who=()):
             add = rank.DISLIKE * weight * (new / len(who) if who else 1.0)
         else:
             add = rank.FINISH
-        st = rank.step(_state(row), add, played=True, voters=rank.voters(conn, msg_id))
+        st = rank.step(_state(row), add, played=True, voters=rank.voters(conn, msg_id), likers=rank.likers(conn, msg_id))
         _write_rank(conn, msg_id, st)
         if skipped:
             conn.execute("UPDATE track_stats SET skip_count = skip_count + 1 WHERE telegram_msg_id = ?", (msg_id,))
@@ -983,9 +983,12 @@ def like_result(msg_id, who=None):
                            (msg_id,)).fetchone()
         if not row or (who and not rank.count_vote(conn, msg_id, who, "like")):
             return
-        st = rank.step(_state(row), rank.LIKE, voters=rank.voters(conn, msg_id))
+        likers = rank.likers(conn, msg_id)
+        st = rank.step(_state(row), rank.LIKE, voters=rank.voters(conn, msg_id), likers=likers)
         love = love_of(row[6], row[7]) + 1
-        if love >= rank.STAR_LOVE and st["rank"] not in (rank.STAR, rank.BLOCKED):
+        # (a star from likes needs them from MIN_LIKERS different listeners, as moving up does:
+        # one listener liking it every day doesn't make it one)
+        if love >= rank.STAR_LOVE and likers >= rank.MIN_LIKERS and st["rank"] not in (rank.STAR, rank.BLOCKED):
             st.update(rank=rank.STAR, star_until=time.time() + rank.STAR_DAYS * 86400, moved=st["rank"])
         _write_rank(conn, msg_id, st)
         conn.execute("UPDATE track_stats SET love = ?, love_at = ? WHERE telegram_msg_id = ?", (love, time.time(), msg_id))

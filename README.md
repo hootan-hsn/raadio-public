@@ -120,8 +120,10 @@ start of longer ones); studio users can edit, remove or add notes and words.
   skip the song (`SKIP_VOTES_NEEDED`), or one when Icecast says they're alone.
 - **Tiers** (`controller/rank.py`): net and plays fade as `x · 0.5^(days / 30)`;
   `rate = net / (plays + 8)`; tier 1 at ≤ −0.08, −1 at ≥ 0.25, blocked at ≥ 0.6. After a move the
-  song is rebased 0.05 inside its new tier and held 3 days (7 by hand). Listener keys are
-  sha256 with a salt kept in the database, one vote per song per day, deleted after 30 days.
+  song is rebased 0.05 inside its new tier and held 3 days (7 by hand). Moving down takes
+  dislikes from 3 different listeners; moving up, likes from 2 (or a song heard to the end
+  often enough). Listener keys are sha256 with a salt kept in the database, one vote per song
+  per day, deleted after 30 days.
 - **Loudness:** each file is measured once with FFmpeg's `ebur128` and played with a fixed gain
   to −14 LUFS, then a peak limiter. No EQ or compression, so songs sound as uploaded.
 - **Blend:** the last and first 5 s are cut and overlapped with equal-power fades, so the level
