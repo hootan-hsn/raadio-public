@@ -11,11 +11,14 @@ How listeners move a song (step() below):
   harder just for collecting more votes.
 - After a move the song starts MARGIN inside its new tier, not on the edge, and stays at
   least HOLD_DAYS (HAND_HOLD_DAYS when set by hand) before listeners can move it again.
-  Moving down also needs dislikes from MIN_VOTERS different listeners.
+  Moving down also needs dislikes from MIN_VOTERS different listeners, and moving up likes
+  from MIN_LIKERS different listeners (one like used to lift a new song straight to tier 1),
+  unless the song has been heard to the end often enough to earn it alone (UP_ON_PLAYS).
 - Each listener counts once per song per day (the controller checks; see song_votes).
 - Star: many recent likes, a song pinned in the channel, or a new post. It lasts STAR_DAYS,
   then the song is tier 1. Nothing is star for good.
-- Blocked stays blocked until someone changes it by hand in the studio.
+- Blocked stays blocked for good: nothing listeners do (likes, plays, fading) and no pin or
+  new post brings it back; only changing it by hand in the studio does.
 """
 import hashlib
 import secrets
@@ -34,6 +37,8 @@ UP_AT, DOWN_AT, BLOCK_AT = -0.08, 0.25, 0.6
 MARGIN = 0.05                                 # a moved song starts this far inside its new tier
 HOLD_DAYS, HAND_HOLD_DAYS = 3, 7
 MIN_VOTERS = 3                                # different listeners' dislikes to move a song down
+MIN_LIKERS = 2                                # different listeners' likes to move a song up ...
+UP_ON_PLAYS = 3 * K                           # ... or this many (fading) plays, most heard to the end
 ENTRY = {STAR: UP_AT - MARGIN, 1: UP_AT - MARGIN, 0: 0.0, -1: DOWN_AT + MARGIN, BLOCKED: BLOCK_AT}
 # chance a song of this tier is in a round, and star songs' extra turns (they also get the
 # priority slot every few songs, like new uploads always did)
@@ -94,11 +99,11 @@ def set_by_hand(tier, plays, now=None):
             None if tier == BLOCKED else now + HAND_HOLD_DAYS * DAY)
 
 
-def step(s, add=0.0, played=False, voters=0, now=None):
+def step(s, add=0.0, played=False, voters=0, now=None, likers=0):
     """A song's state after one event. s: dict with rank, net, plays, at, star_until,
     hold_until. add: what the event adds to net (DISLIKE, LIKE or FINISH, times its weight);
     played: it was a play (to the end or skipped); voters: different listeners who disliked
-    it lately. Returns the new state (with "moved": the old tier if it changed)."""
+    it lately; likers: different listeners who liked it lately. Returns the new state (with "moved": the old tier if it changed)."""
     now = now or time.time()
     t = s.get("rank") or 0
     net, plays = fade(s.get("net") or 0.0, s.get("at"), now), fade(s.get("plays") or 0.0, s.get("at"), now)
@@ -118,6 +123,8 @@ def step(s, add=0.0, played=False, voters=0, now=None):
     if want == t or now < (s.get("hold_until") or 0):
         return out
     if want < t and voters < MIN_VOTERS:
+        return out
+    if want > t and likers < MIN_LIKERS and plays < UP_ON_PLAYS:
         return out
     out.update(rank=want, net=rebase(want, plays), star_until=None, hold_until=now + HOLD_DAYS * DAY, moved=t)
     return out
@@ -191,11 +198,15 @@ def count_vote(conn, msg_id, voter, kind, now=None):
                         (msg_id, _voter_key(conn, voter), day, kind)).rowcount == 1
 
 
-def voters(conn, msg_id, now=None):
-    """Different listeners who disliked the song in the last HALF_DAYS."""
+def voters(conn, msg_id, now=None, kind="dislike"):
+    """Different listeners who disliked (or, kind="like", liked) the song in the last HALF_DAYS."""
     since = int((now or time.time()) // DAY) - HALF_DAYS
     return conn.execute("SELECT COUNT(DISTINCT voter) FROM song_votes WHERE telegram_msg_id = ? "
-                        "AND kind = 'dislike' AND day >= ?", (msg_id, since)).fetchone()[0]
+                        "AND kind = ? AND day >= ?", (msg_id, kind, since)).fetchone()[0]
+
+
+def likers(conn, msg_id, now=None):
+    return voters(conn, msg_id, now, kind="like")
 
 
 def prune_votes(conn, now=None):

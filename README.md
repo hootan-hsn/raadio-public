@@ -97,7 +97,7 @@ studio's Rotation tile (`POST /api/curator/tracks/{id}` with `{"tier": "star" | 
 A dislike is the skip vote: enough of them and the song fades out and the next one starts. The
 vote's reply says when (`lands_at`), and the player plays a tuning sound until then, the same
 with the screen on or off, landing no sooner than 5 s after the press (`SKIP_LANDS_MS` in
-`web/script.js`): measured 5.2 s to full volume in Chrome, Safari and Firefox alike. The player
+`player/01-basics.js`): measured 5.2 s to full volume in Chrome, Safari and Firefox alike. The player
 feeds the stream in itself through Media Source, repackaging the Ogg Opus as WebM for Chrome and
 Firefox (`OggToWebm`, no re-encoding), so it can land a skip as soon as it chooses. A song that ends on its own blends into the next: the last 5 s of one and the
 first 5 s of the next are cut, and the two overlap for 5 s (`BLEND` in the controller; songs
@@ -120,8 +120,10 @@ start of longer ones); studio users can edit, remove or add notes and words.
   skip the song (`SKIP_VOTES_NEEDED`), or one when Icecast says they're alone.
 - **Tiers** (`controller/rank.py`): net and plays fade as `x · 0.5^(days / 30)`;
   `rate = net / (plays + 8)`; tier 1 at ≤ −0.08, −1 at ≥ 0.25, blocked at ≥ 0.6. After a move the
-  song is rebased 0.05 inside its new tier and held 3 days (7 by hand). Listener keys are
-  sha256 with a salt kept in the database, one vote per song per day, deleted after 30 days.
+  song is rebased 0.05 inside its new tier and held 3 days (7 by hand). Moving down takes
+  dislikes from 3 different listeners; moving up, likes from 2 (or a song heard to the end
+  often enough). Listener keys are sha256 with a salt kept in the database, one vote per song
+  per day, deleted after 30 days.
 - **Loudness:** each file is measured once with FFmpeg's `ebur128` and played with a fixed gain
   to −14 LUFS, then a peak limiter. No EQ or compression, so songs sound as uploaded.
 - **Blend:** the last and first 5 s are cut and overlapped with equal-power fades, so the level
@@ -156,10 +158,11 @@ docker compose ps             # both should say "healthy" after about 30 s
 
 The containers listen only on 127.0.0.1 (Icecast on 8000, API on 8080). Put Nginx in front of
 them using the files in [`deploy/nginx`](deploy/nginx). Then point `CONFIG.HOSTS` in
-`web/script.js` at your own domain, as it starts out pointing at raadio.xyz.
+`player/01-basics.js` at your own domain, as it starts out pointing at raadio.xyz.
 
 Login starts as a demo: any name and password open the studio, nothing leaves the browser and
-nothing is saved. For real accounts, set `DEMO_LOGIN: false` in `web/script.js` and create users
+nothing is saved. For real accounts, set `DEMO_LOGIN: false` in `player/01-basics.js` (then
+`python3 tools/build-player.py`) and create users
 with `controller/manage_users.py`.
 
 Only play music you have the right to broadcast. Licensing depends on your country.
@@ -168,7 +171,9 @@ Only play music you have the right to broadcast. Licensing depends on your count
 
 ```
 controller/   FastAPI app, Telegram client, FFmpeg encoder, studio and analytics
-web/          The player (PWA), with no build step
+web/          The player (PWA), served as it is: no bundler, no npm
+player/       The player's code in parts; tools/build-player.py joins them into
+              web/script.js (see player/README.md)
 deploy/       Nginx, Icecast and deployment scripts
 infra/        Terraform for the AWS server, firewall and alerts
 relay/        One-command relay server
