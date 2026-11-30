@@ -4506,8 +4506,28 @@
       if (!shineEl || !shineEl.isConnected) shineEl = [].slice.call(document.querySelectorAll(".face--front rect.np-shine")).pop() || null;
       var card = document.querySelector(".face--front"), hosts = new Map();
       panels.forEach(function (p) { if (p.visible && p.w) hosts.set(p, p.host.getBoundingClientRect()); });
+      // The shine itself slides across the logo all the time (the np-shine animation), so
+      // only where it was now is kept, with how far along its slide it was and the logo's
+      // scale: each frame then moves it on by its slide since (see shineAt), smoothly
+      var svg = shineEl && shineEl.ownerSVGElement, vb = svg && svg.viewBox && svg.viewBox.baseVal;
+      var sr = svg && vb && vb.width ? svg.getBoundingClientRect() : null;
       return { card: card && card.getBoundingClientRect(), shine: shineEl && shineEl.getBoundingClientRect(),
+               slid: shineSlid(), scale: sr ? sr.width / vb.width : 1,
                hosts: hosts, well: cssColor("--well", [0.87, 0.85, 0.81]) };
+    }
+    // how far the shine has slid along its band (its animated translate, in the logo's units):
+    // read from its computed style, which costs no layout
+    function shineSlid() {
+      try {
+        var m = /matrix\(([^)]+)\)/.exec(getComputedStyle(shineEl).transform || "");
+        return m ? parseFloat(m[1].split(",")[4]) || 0 : 0;
+      } catch (e) { return 0; }
+    }
+    var COS25 = Math.cos(25 * Math.PI / 180), SIN25 = Math.sin(25 * Math.PI / 180);
+    // the shine's centre now: where it was measured, moved on along its 25deg band
+    function shineAt() {
+      var sb = geo.shine, d = (shineSlid() - geo.slid) * geo.scale;
+      return { x: (sb.left + sb.right) / 2 + d * COS25, y: (sb.top + sb.bottom) / 2 + d * SIN25 };
     }
     window.addEventListener("resize", function () { geo = null; });
 
@@ -4535,6 +4555,7 @@
         var e = beamPhase(), dark = document.body.classList.contains("dark-mode") ? 1 : 0;
         if (!geo || turning || t - geoAt > 500) { geo = measure(); geoAt = t; }
         var cb = geo.card, sb = geo.shine, useShine = sb && sb.width > 0, well = geo.well;
+        var sh = useShine ? shineAt() : null;
         panels.forEach(function (p) {
           if (!p.visible || !p.w) return;
           var hb = geo.hosts.get(p);
@@ -4542,7 +4563,7 @@
           var k = hb.width / p.w || 1;
           var beamX;
           if (useShine) {
-            var sx = (sb.left + sb.right) / 2, sy = (sb.top + sb.bottom) / 2;
+            var sx = sh.x, sy = sh.y;
             beamX = (sx - (hb.top + hb.height / 2 - sy) * TAN25 - hb.left) / k - p.w / 2;
           } else {
             beamX = cb ? ((cb.left + cb.width * (-0.15 + 0.6 * e)) - hb.left) / k - p.w / 2 : 0;
