@@ -806,7 +806,7 @@
       }
       var timer = setTimeout(check, 9000);
       el.addEventListener("progress", onData);
-      // (back on screen or back online with this try hearing nothing: it's let go and the next
+      // (back on screen with this try hearing nothing: it's let go and the next
       // one starts now, not up to 9 s later. A phone cuts a page's network in the background,
       // and a try made then just hangs.)
       var mine = stuckTry = function () { if (Date.now() - lastData > 2000) fail("timeout"); };
@@ -1271,7 +1271,6 @@
       // (fed in and still playing from the buffer: it reconnects right away and carries on)
       if (wanted && cur._feed && cur._feed.resuming && audible(cur) && ahead(cur) > 1) cur._feed.now();
       else if (wanted && !connecting) connect("online");
-      else if (wanted) unstick();
       emit("online");
     });
     window.addEventListener("offline", function () { emit("offline"); });
