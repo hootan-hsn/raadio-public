@@ -42,6 +42,49 @@
   /* ---------------- Small helpers ---------------- */
   function $(id) { return document.getElementById(id); }
   function setText(el, text) { if (el && el.textContent !== text) el.textContent = text; }
+
+  // Song names typed in Unicode's "mathematical" letters (𝑶𝒏𝒆, 𝐁𝐨𝐥𝐝, 𝘚𝘢𝘯𝘴…), the way to get
+  // bold or italic into a plain-text title. Mulish has none of them, so a phone drew them in
+  // some serif. Shown here as the plain letters in the station's own font, still bold or
+  // italic. The name itself stays as written: nameOf() gives it back for copying, the tab's
+  // title and the lock screen.
+  var LETTERLIKE = "ℊℋℌℍℎℐℑℒℕℙℚℛℜℝℤℨℬℭℯℰℱℳℴ";
+  function mathStyle(cp) {                    // 1 bold, 2 italic, 3 both, 0 plain; -1 not one of them
+    if (cp === 0x210E) return 2;                                           // (italic h lives here)
+    if (cp < 0x1D400 || cp > 0x1D7FF) return LETTERLIKE.indexOf(String.fromCodePoint(cp)) >= 0 ? 0 : -1;
+    if (cp < 0x1D6A4) return [1, 2, 3, 0, 1, 0, 0, 1, 0, 1, 2, 3, 0][(cp - 0x1D400) / 52 | 0];
+    if (cp < 0x1D6A8) return 2;                                            // (dotless i and j)
+    if (cp < 0x1D7CA) return [1, 2, 3, 1, 3][(cp - 0x1D6A8) / 58 | 0];     // Greek
+    if (cp < 0x1D7CE) return 1;
+    return [1, 0, 0, 1, 0][(cp - 0x1D7CE) / 10 | 0];                       // digits
+  }
+  function setName(el, text) {
+    if (!el) return;
+    text = text || "";
+    if (el.getAttribute("data-name") === text && el.textContent) return;
+    el.setAttribute("data-name", text);
+    if (!/[\uD835]/.test(text)) { el.textContent = text; return; }
+    el.textContent = "";
+    var run = "", style = 0;
+    function flush() {
+      if (!run) return;
+      if (!style) el.appendChild(document.createTextNode(run));
+      else {
+        var s = document.createElement("span");
+        s.className = (style & 1 ? "fx-b" : "") + (style === 3 ? " " : "") + (style & 2 ? "fx-i" : "");
+        s.textContent = run; el.appendChild(s);
+      }
+      run = "";
+    }
+    Array.from(text).forEach(function (ch) {
+      var st = mathStyle(ch.codePointAt(0)), plain = st < 0 ? ch : ch.normalize("NFKC");
+      if (st < 0) st = /\s/.test(ch) && run ? style : 0;     // (a space inside a bold word run stays in it)
+      if (st !== style) { flush(); style = st; }
+      run += plain;
+    });
+    flush();
+  }
+  function nameOf(el) { return el ? (el.hasAttribute("data-name") ? el.getAttribute("data-name") : el.textContent) : ""; }
   function clamp(n, lo, hi) { return Math.min(hi, Math.max(lo, n)); }
 
   var store = {

@@ -52,8 +52,8 @@
         if (d.id != null) shownId = d.id;
         lastTitle = d.title || (newSong ? "Unnamed Track" : lastTitle);
         lastLive = liveNow;
-        setText(ui.songName, lastTitle);
-        setText(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
+        setName(ui.songName, lastTitle);
+        setName(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
         updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }

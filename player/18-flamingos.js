@@ -708,6 +708,7 @@
     // the gap between visits: 14-32 s when you've just tuned in, down to 7-17 s after 40 min
     function schedule(ms) {
       clearTimeout(timer);
+      if (!engine.isOn()) { timer = 0; return; }   // (stopped: none until Play is tapped again)
       var L = loyalty();
       timer = setTimeout(visit, ms || (14000 - 7000 * L) + Math.random() * (18000 - 8000 * L));
     }
@@ -715,7 +716,9 @@
       if (st === "live" && !listenSince) listenSince = Date.now();
       if (st === "idle") listenSince = 0;
       if (st === "live" && !out.length) schedule(12000 + Math.random() * 15000);
-      if (st === "idle" && out.length) leaveAll();
+      // stopped: the birds out now finish what they're doing (one sitting on the screen isn't
+      // swept off it), and no new ones come until Play is tapped again
+      if (st === "idle") { clearTimeout(timer); timer = 0; }
     });
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) { if (out.length) leaveAll(); }
@@ -745,7 +748,7 @@
       function frame(t) {
         if (!el.isConnected) { floatie = null; return; }
         var k = (t - t0) / dur, W = wave.clientWidth, w = el.offsetWidth || 40;
-        if (k >= 1 || !engine.isOn() || document.hidden) { el.remove(); floatie = null; floatLater(); return; }
+        if (k >= 1 || document.hidden) { el.remove(); floatie = null; floatLater(); return; }   // (stopped: it floats on out)
         var x = ltr ? -w + (W + w) * k : W - (W + w) * k;
         // it rides on the bars: where they've gone (before a song starts, after it ends, in
         // its silences, off the window's ends) it goes with them, and comes back with them;

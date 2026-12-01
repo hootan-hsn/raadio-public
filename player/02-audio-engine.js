@@ -806,7 +806,11 @@
       }
       var timer = setTimeout(check, 9000);
       el.addEventListener("progress", onData);
-      function cleanup() { clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
+      // (back on screen with this try hearing nothing: it's let go and the next
+      // one starts now, not up to 9 s later. A phone cuts a page's network in the background,
+      // and a try made then just hangs.)
+      var mine = stuckTry = function () { if (Date.now() - lastData > 2000) fail("timeout"); };
+      function cleanup() { if (stuckTry === mine) stuckTry = null; clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
         if (settled) return; settled = true; cleanup();
         if (my !== gen) { if (el._try === my) release(el); return; }
@@ -847,7 +851,8 @@
         if (hosts.count() > 1 && (playedHere ? tries >= 8 && tries % 4 === 0 : tries % 3 === 0)) { playedHere = false; emit("host", hosts.next()); }
         emit("retry", { n: n + 1, why: why, reason: reason });
         // Between tracks the mount is gone for under a second: poll quickly for ~2 s, then back off
-        var delay = n < 6 ? 300 : Math.min(500 * Math.pow(2, n - 6), 4000);
+        var delay = why === "timeout" && kicked ? 0 : n < 6 ? 300 : Math.min(500 * Math.pow(2, n - 6), 4000);
+        kicked = false;
         setTimeout(function () { attempt(my, reason, n + 1); }, delay);
       }
       el.addEventListener("canplay", ok);
@@ -1247,12 +1252,20 @@
       emit("state", "idle");
     }
 
+    // A reconnection hanging on a dead line: start the next try now, and a fed stream that's
+    // carrying on from its buffer reconnects now
+    var stuckTry = null, kicked = false;
+    function unstick() {
+      if (connecting && stuckTry) { kicked = true; stuckTry(); kicked = false; }
+      else if (cur._feed && cur._feed.resuming && audible(cur)) cur._feed.now();
+    }
     document.addEventListener("visibilitychange", function () {
       // (a skip carries on in the background: nothing in it is muted, see skipDuck)
       if (document.hidden && wanted) {
         try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
       }
       if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
+      else if (document.visibilityState === "visible" && wanted) unstick();
     });
     window.addEventListener("online", function () {
       // (fed in and still playing from the buffer: it reconnects right away and carries on)
