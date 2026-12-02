@@ -109,10 +109,10 @@ EOF
 EOF
   # what a new listener gets at once: just over what browsers wait for before playing
   # (~32 KB of Opus, ~128 KB of MP3), so the sound starts as soon as they press play
-  relay_block /radio.opus 256000     # Opus: ~30 s, the buffer through a dropped connection (see deploy/icecast)
+  relay_block /radio.opus 320000     # Opus: ~30 s, the buffer through a dropped connection (see deploy/icecast)
   relay_block /radio-lite.opus 128000
                                      # MP3: start threshold + 3 s of audio
-  relay_block /radio.mp3 176000
+  relay_block /radio.mp3 192000
   relay_block /radio-lite.mp3 152000
   cat <<EOF
     <fileserve>1</fileserve>
