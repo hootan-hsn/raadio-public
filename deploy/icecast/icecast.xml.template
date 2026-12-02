@@ -42,17 +42,17 @@
 
     <mount type="normal">
         <mount-name>/radio.mp3</mount-name>
-        <burst-size>176000</burst-size>   <!-- MP3 128k: Chrome starts at ~128 KB, +3 s -->
+        <burst-size>192000</burst-size>   <!-- MP3 160k: Chrome starts at ~128 KB, +3 s -->
         <stream-name>Raadio</stream-name>
         <public>0</public>
     </mount>
 
     <mount type="normal">
         <mount-name>/radio.opus</mount-name>
-        <!-- Opus 64k: ~30 s of audio. Played from its start, so a listener always has ~28 s
+        <!-- Opus 80k: ~30 s of audio. Played from its start, so a listener always has ~28 s
              in hand: the player reconnects through a dropped connection (a tunnel, the metro)
              and carries on from the very page where it broke off (web/script.js, feed). -->
-        <burst-size>256000</burst-size>
+        <burst-size>320000</burst-size>
         <stream-name>Raadio (Opus)</stream-name>
         <public>0</public>
     </mount>

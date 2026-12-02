@@ -482,8 +482,8 @@
     // go by these figures.
     function streamInfo(url) {
       var ogg = /\.opus/.test(url), small = /-lite\./.test(url);
-      var kbit = ogg ? (small ? 32 : 64) : (small ? 64 : 128);
-      var bytes = ogg ? (small ? 128000 : 256000) : (small ? 152000 : 176000);
+      var kbit = ogg ? (small ? 32 : 80) : (small ? 64 : 160);
+      var bytes = ogg ? (small ? 128000 : 320000) : (small ? 152000 : 192000);
       return { ogg: ogg, kbit: kbit, bytes: bytes, burst: ogg ? (small ? 30.1 : 29.8) : bytes * 8 / 1000 / kbit };
     }
     function burstSeconds() { return streamInfo(streamUrl()).burst; }
@@ -2108,7 +2108,7 @@
   function showQuality() {
     if (!qualityBtn) return;
     var saver = engine.quality() === "saver";
-    var mb = engine.opus() ? { hq: 29, saver: 14 } : { hq: 58, saver: 29 };   // per hour
+    var mb = engine.opus() ? { hq: 36, saver: 14 } : { hq: 72, saver: 29 };   // per hour
     setText(qualityBtn, saver ? "Saver" : "HQ");
     qualityBtn.setAttribute("aria-pressed", saver ? "false" : "true");
     qualityBtn.title = saver

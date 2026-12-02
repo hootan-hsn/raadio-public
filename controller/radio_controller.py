@@ -80,6 +80,9 @@ API_ID = int(env("TG_API_ID", required=True))
 API_HASH = env("TG_API_HASH", required=True)
 SESSION_NAME = env("TG_SESSION_NAME", "radio_user")       # data/<name>.session
 CHANNEL_ID = int(env("TG_CHANNEL_ID", required=True))
+# A chat to find better-quality copies of the channel's songs in (better_copy.py): its invite
+# link, @name or id. The account above must be in it. Empty: off.
+BETTER_COPY_CHAT = env("BETTER_COPY_CHAT", "")
 
 # ---- Files (all under data/, which Git ignores) ----------------------
 DATA_DIR = data_path(env("DATA_DIR", "data"))
@@ -95,14 +98,14 @@ _ICECAST_PASSWORD = quote(env("ICECAST_SOURCE_PASSWORD", required=True), safe=""
 _ICECAST_BASE = f"icecast://source:{_ICECAST_PASSWORD}@{ICECAST_HOST}:{ICECAST_PORT}"
 ICECAST_URL = f"{_ICECAST_BASE}/radio.mp3"
 
-BITRATE = env("MP3_BITRATE", "128k")          # MP3 mount, for older iPhones and car stereos
+BITRATE = env("HQ_MP3_BITRATE", "160k")          # MP3 mount, for older iPhones and car stereos
 
 # ---- Opus mounts ---------------------------------------------------------
 # Same audio on more Icecast mounts, same password. Listeners pick in the player:
-#   /radio.opus       "HQ" (default): 64 kbps, close to CD quality, ~29 MB an hour
+#   /radio.opus       "HQ" (default): 80 kbps, close to CD quality, ~36 MB an hour
 #   /radio-lite.opus  "Saver": 32 kbps, for slow or expensive connections, ~14 MB an hour
 OPUS_ENABLED = env_bool("OPUS_ENABLED", True)
-OPUS_BITRATE = env("OPUS_BITRATE", "64k")
+OPUS_BITRATE = env("HQ_OPUS_BITRATE", "80k")
 OPUS_URL = f"{_ICECAST_BASE}/radio.opus"
 OPUS_LITE_BITRATE = env("OPUS_LITE_BITRATE", "32k")   # empty = no Saver mount
 OPUS_LITE_URL = f"{_ICECAST_BASE}/radio-lite.opus"
@@ -1592,6 +1595,10 @@ async def track_gain(path: str) -> float:
     return gain
 
 
+from better_copy import BetterCopy            # noqa: E402
+BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m))
+
+
 async def fetch_next(queue: TrackQueue):
     """Pick the next track and download it. Runs in the background while music plays."""
     msg_id, title, artist = await queue.next()
@@ -1613,6 +1620,13 @@ async def fetch_next(queue: TrackQueue):
             pass
     else:
         raise RuntimeError(f"Track {msg_id} wouldn't download completely")
+    better = await BETTER.of(msg_id, title, artist, message.audio, path)
+    if better != path:                 # (the same song in better quality: that file plays)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        path = better
     await track_gain(path)             # its loudness, measured before it plays
     VIBE.start(str(msg_id), path)      # the waveform's data (one heavy job at a time, not both at once)
     return msg_id, title, artist, path
@@ -2171,7 +2185,12 @@ async def radio_step(bc: Broadcaster, queue: TrackQueue, st):
     pending = COMING[0]
     if not pending.done():
         await flush_blend(bc)          # (no next song to blend into yet: the last one fades out)
-    await bc.pump_until(pending, stop=lambda: STUDIO.has_due() or LIVE.on_air() is not None)
+    if not pending.done():
+        BETTER.hurry()                 # (it's needed now: the channel's own file)
+    try:
+        await bc.pump_until(pending, stop=lambda: STUDIO.has_due() or LIVE.on_air() is not None)
+    finally:
+        BETTER.calm()
     if not pending.done():
         return
     COMING.pop(0)
