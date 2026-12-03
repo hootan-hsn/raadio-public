@@ -210,3 +210,32 @@ def test_the_log_says_why_a_song_kept_the_channels_file(tmp_path, capsys):
     assert "not in the chat (1 others" in said([audio(320)], name=("Other", "Bob"))
     assert "another length (50 s, not 40 s)" in said([audio(320, 50)])
     assert "not better (96 and 100 kbit/s)" in said([audio(320, 50), audio(100)])
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("hiss", ["0.004", "0.01"])
+def test_old_recordings_real_copies_play_and_saved_again_ones_dont(songs, tmp_path, hiss):
+    """A dull recording with tape hiss: nothing at the top of the treble in any copy."""
+    async def both(f):
+        return (await bc.listen(str(tmp_path / f)))[1], await bc.holes(str(tmp_path / f))
+
+    def take(a, b):
+        return bc.more_detail(a[0], b[0]) or (bc.none_less(a[0], b[0]) and bc.fewer_holes(a[1], b[1]))
+    ff("-i", songs / "one.wav", "-f", "lavfi", "-i", f"anoisesrc=c=pink:a={hiss}:r=44100:d=40:seed=3", "-filter_complex",
+       "[0:a]lowpass=f=4500,lowpass=f=5000[m];[1:a]lowpass=f=12000[h];[m][h]amix=inputs=2:normalize=0", "-ac", "2", tmp_path / "old.wav")
+    for k in ("96", "128", "320"):
+        ff("-i", tmp_path / "old.wav", "-b:a", k + "k", tmp_path / f"{k}.mp3")
+        ff("-i", tmp_path / f"{k}.mp3", "-b:a", "320k", tmp_path / f"{k}again.mp3")
+        ff("-i", tmp_path / f"{k}.mp3", tmp_path / f"{k}again.flac")
+    ff("-i", tmp_path / "old.wav", tmp_path / "real.flac")
+
+    async def go():
+        return {f.name: await both(f.name) for f in tmp_path.iterdir()}
+    L = asyncio.run(go())
+    got = {(a, b): take(L[a + ".mp3"], L[b]) for a in ("96", "128", "320") for b in L if not b.startswith(a + ".")}
+    print(got)
+    for k in ("96", "128", "320"):
+        for again in ("mp3", "flac"):
+            assert not got[k, f"{k}again.{again}"], (k, again, L[k + ".mp3"], L[f"{k}again.{again}"])
+    assert got["96", "320.mp3"] and got["96", "real.flac"], (L["96.mp3"], L["320.mp3"])
+    assert not got["128", "96again.mp3"] and not got["320", "128again.flac"]

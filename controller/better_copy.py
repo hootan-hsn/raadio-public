@@ -10,7 +10,8 @@ A copy has to pass all of these:
   3. clearly more data: a fifth more bitrate (counting what each format does with it)
   4. the same recording: the loudness of both files rises and falls together
   5. real detail the channel's file lost: more at the very top of the treble, and no less of
-     it lower down (a small file saved again as 320k is bigger but has nothing more up there)
+     it lower down (a small file saved again as 320k is bigger but has nothing more up there). For old, dull recordings: no silent holes
+     a small MP3 leaves in faint treble (see holes)
 
 Whatever goes wrong, or takes too long, the channel's own file plays. Files are only kept as
 long as the channel's are: they're deleted after they play.
@@ -117,8 +118,46 @@ async def listen(path):
 
 def more_detail(ours, theirs):
     """Whether a file holds real treble ours doesn't, and lacks none that ours has."""
-    return (all(t >= o - 1.0 for o, t in zip(ours, theirs, strict=True))
+    return (none_less(ours, theirs)
             and any(t >= o + MORE_DB for o, t in zip(ours[TOP:], theirs[TOP:], strict=True)))
+
+
+# Old and dull recordings have no treble at the top to show a real copy by. But a small MP3
+# drops the faintest treble moment by moment, leaving silent holes; saved again, the holes are
+# still there, and a real copy has them filled. So: how quiet each band gets in its quietest
+# tenth and quarter. (Fainter than HOLE_FLOOR doesn't count: rounding to 16 bits is ~ -110.)
+HOLE_BANDS = ((4000, 6000), (6000, 9000), (9000, 12000), (12000, 15000))
+HOLE_FLOOR = -96.0
+
+
+async def holes(path):
+    """(the whole's level, the quiet moments' levels of each HOLE_BANDS), in dB."""
+    out = []
+    for lo, hi in ((0, 22050), *HOLE_BANDS):       # (75 s of it is enough, and quick on a small server)
+        text, _err = await _run((
+            "nice", "-n", "15", "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-t", "75", "-i", path, "-vn", "-af",
+            "aformat=channel_layouts=mono:sample_rates=44100:sample_fmts=fltp,"
+            f"firequalizer=gain='if(between(f,{lo},{hi}),0,-INF)',asetnsamples=576,"
+            "astats=metadata=1:reset=1,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=-", "-f", "null", "-"))
+        v = sorted(HOLE_FLOOR if x in (b"-inf", b"nan") else max(HOLE_FLOOR, float(x))
+                   for x in re.findall(rb"RMS_level=(\S+)", text))
+        if len(v) < 100:
+            raise RuntimeError(f"couldn't read {os.path.basename(path)}")
+        out.append(v)
+    whole = out[0][len(out[0]) // 2]
+    return whole, [x for v in out[1:] for x in (v[len(v) // 10], v[len(v) // 4])]
+
+
+def fewer_holes(ours, theirs):
+    """Whether a file fills holes ours has, and has none that ours hasn't."""
+    if abs(ours[0] - theirs[0]) > 2.0:             # (not the same loudness: they can't be compared)
+        return False
+    d = [(t - theirs[0]) - (o - ours[0]) for o, t in zip(ours[1], theirs[1], strict=True)]
+    return min(d) >= -1.5 and max(d) >= MORE_DB + 1
+
+
+def none_less(ours, theirs):
+    return all(t >= o - 1.0 for o, t in zip(ours, theirs, strict=True))
 
 
 def _alike(a, b):
@@ -262,7 +301,8 @@ class BetterCopy:
                 if not await asyncio.to_thread(same_recording, ours[0], theirs[0]):
                     print(f"Better copy: {title}: same name, another recording")
                     continue
-                if not more_detail(ours[1], theirs[1]):
+                if not more_detail(ours[1], theirs[1]) and not (
+                        none_less(ours[1], theirs[1]) and fewer_holes(await holes(path), await holes(got))):
                     print(f"Better copy: {title}: bigger, but no more detail in it")
                     continue
                 kept = True
