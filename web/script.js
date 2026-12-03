@@ -3950,9 +3950,19 @@
     fetch(url).then(function (r) { if (!r.ok) throw new Error("no cover"); return r.blob(); }).then(function (b) {
       var u = URL.createObjectURL(b), im = new Image();
       im.onload = function () {
-        if (songCover !== mine) { URL.revokeObjectURL(u); return; }
-        mine.art = u;
-        if (nameOf(ui.songName) === title) { metaWant = null; updateMeta(title, nameOf(ui.artistName)); }
+        // (as a PNG, and with no icons beside it: Chrome on Android takes a PNG over a JPEG, so
+        // it showed the flamingo icon instead)
+        var cv = document.createElement("canvas"), sm = document.createElement("canvas");
+        cv.width = cv.height = 512; sm.width = sm.height = 128;
+        cv.getContext("2d").drawImage(im, 0, 0, 512, 512);
+        sm.getContext("2d").drawImage(cv, 0, 0, 128, 128);
+        URL.revokeObjectURL(u);
+        cv.toBlob(function (png) {
+          if (!png || songCover !== mine) return;
+          mine.small = sm.toDataURL("image/png");
+          mine.art = URL.createObjectURL(png);
+          if (nameOf(ui.songName) === title) { metaWant = null; updateMeta(title, nameOf(ui.artistName)); }
+        }, "image/png");
       };
       im.onerror = function () { URL.revokeObjectURL(u); };
       im.src = u;
@@ -3970,7 +3980,7 @@
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
           title: title || "Raadio", artist: artist || "Raadio", album: album,
-          artwork: songCover.art && songCover.title === title ? [{ src: songCover.art, sizes: "512x512", type: "image/jpeg" }].concat(icons) : art ? [{ src: art.big, sizes: "512x512", type: "image/png" }]
+          artwork: songCover.art && songCover.title === title ? [{ src: songCover.art, sizes: "512x512", type: "image/png" }, { src: songCover.small, sizes: "128x128", type: "image/png" }] : art ? [{ src: art.big, sizes: "512x512", type: "image/png" }]
             .concat(art.small ? [{ src: art.small, sizes: "128x128", type: "image/png" }] : []).concat(icons) : icons
         });
       } catch (e) { /* ignore */ }
@@ -8873,7 +8883,7 @@
     if (logo) logo.addEventListener("click", function () {
       if (logoT || dlg.open) return;
       var r = logo.getBoundingClientRect();
-      fx(r.left + r.width * 0.4, r.top - 12, "!", "fx-bang", 900);
+      fx(r.left + r.width * 0.4, r.top - 16, "!", "fx-bang fx-bang--logo", 900);
       logoT = setTimeout(function () { logoT = 0; leaveAll(); openCatch(logo.getBoundingClientRect()); }, perf.reducedMotion ? 0 : 560);
     });
     form.addEventListener("submit", function (e) {

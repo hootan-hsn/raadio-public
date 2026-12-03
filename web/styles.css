@@ -2393,6 +2393,8 @@ body.dark-mode .fl-bird { --fl-line: rgba(226, 192, 130, 0.88); }
 @keyframes fx-heart { 0% { opacity: 0; transform: scale(0.2); } 12% { opacity: 1; transform: scale(1.25); } 20%, 30%, 40% { transform: scale(1); } 25%, 35% { transform: scale(1.15); }
   100% { opacity: 0; transform: translateY(-34px) scale(0.9); } }
 .fx-bang { font: 800 22px/1 var(--ui); animation: fx-bang 0.9s cubic-bezier(0.3, 1.5, 0.5, 1) forwards; }
+/* (over the brass nameplate: the ON AIR pink with a cream edge, so it's seen) */
+.fl-fx.fx-bang--logo { color: var(--live); font-size: 30px; font-weight: 900; -webkit-text-stroke: 4px var(--cream); paint-order: stroke fill; z-index: 60; }
 @keyframes fx-bang { 0% { opacity: 0; transform: scale(0.2) translateY(8px); } 25% { opacity: 1; transform: scale(1.15); } 80% { opacity: 1; transform: scale(1); } 100% { opacity: 0; transform: translateY(-6px); } }
 .fx-ball { width: 14px; height: 14px; }
 .fx-shadow { height: 4px; border-radius: 50%; background: var(--well-ink); opacity: 0.4; filter: blur(0.6px); }
