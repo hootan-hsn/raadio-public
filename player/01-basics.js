@@ -267,7 +267,14 @@
       if (!/^https?:/.test(location.protocol) || /\.github\.io$|^localhost$|^127\./.test(location.hostname)) return;
       if (list.indexOf(o) === -1) { list.unshift(o); list.fromPage = true; }
     })();
-    var idx = list.fromPage ? 0 : Math.max(0, list.indexOf(store.get("raadio.host", list[0])));
+    // The first address always has priority (raadio.xyz, or a relay the page was opened from);
+    // the others only stand in while it doesn't answer. Which one worked last isn't remembered:
+    // one bad moment used to keep a listener on the old name for good.
+    var idx = 0;
+    store.del("raadio.host");
+    setInterval(function () {                        // (standing in: back to the first once it answers)
+      if (idx !== 0 && !document.hidden && navigator.onLine !== false) probe(list[0], 0).then(function () { idx = 0; }, function () { /* not yet */ });
+    }, 60000);
 
     // Asks for the stream itself (not the page: a VPN or a relay that refuses foreign
     // addresses can let the page through, or the service worker can answer it from its
@@ -290,15 +297,15 @@
       current: function () { return list[idx]; },
       count: function () { return list.length; },
       others: function () { return list.filter(function (_, i) { return i !== idx; }); },
-      next: function () { idx = (idx + 1) % list.length; store.set("raadio.host", list[idx]); return list[idx]; },
+      next: function () { idx = (idx + 1) % list.length; return list[idx]; },
       label: function (h) { try { return new URL(h || list[idx]).hostname; } catch (e) { return h; } },
       // a relay: an address that isn't one of ours (the page opened from a relay's own domain)
       isRelay: function () { return CONFIG.HOSTS.indexOf(list[idx]) === -1; },
       pick: function () {
         if (list.length < 2 || !Promise.any) return Promise.resolve(list[idx]);
-        // the last host that worked gets a head start, so most people stay where they were
-        return Promise.any(list.map(function (h, i) { return probe(h, i === idx ? 0 : 400); }))
-          .then(function (h) { idx = list.indexOf(h); store.set("raadio.host", h); return h; })
+        // the first gets a head start: another is used only if it hasn't answered by then
+        return Promise.any(list.map(function (h, i) { return probe(h, i === 0 ? 0 : 2500); }))
+          .then(function (h) { idx = list.indexOf(h); return h; })
           .catch(function () { return list[idx]; });
       }
     };
