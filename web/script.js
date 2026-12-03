@@ -278,7 +278,19 @@
       if (!/^https?:/.test(location.protocol) || /\.github\.io$|^localhost$|^127\./.test(location.hostname)) return;
       if (list.indexOf(o) === -1) { list.unshift(o); list.fromPage = true; }
     })();
-    var idx = list.fromPage ? 0 : Math.max(0, list.indexOf(store.get("raadio.host", list[0])));
+    // The first address always has priority (raadio.xyz, or a relay the page was opened from);
+    // the others only stand in while it doesn't answer. Which one worked last isn't remembered:
+    // one bad moment used to keep a listener on the old name for good. Only that the first
+    // didn't answer is (where it's blocked, the next one starts straight away, not after a
+    // wait), until it answers again.
+    var down = list.length > 1 && store.get("raadio.down", null) === list[0];
+    var idx = down ? 1 : 0;
+    function firstUp() { idx = 0; down = false; store.del("raadio.down"); }
+    function firstDown() { if (!down && navigator.onLine !== false) { down = true; store.set("raadio.down", list[0]); } }
+    store.del("raadio.host");
+    setInterval(function () {                        // (standing in: back to the first once it answers)
+      if (idx !== 0 && !document.hidden && navigator.onLine !== false) probe(list[0], 0).then(firstUp, function () { /* not yet */ });
+    }, 60000);
 
     // Asks for the stream itself (not the page: a VPN or a relay that refuses foreign
     // addresses can let the page through, or the service worker can answer it from its
@@ -301,15 +313,19 @@
       current: function () { return list[idx]; },
       count: function () { return list.length; },
       others: function () { return list.filter(function (_, i) { return i !== idx; }); },
-      next: function () { idx = (idx + 1) % list.length; store.set("raadio.host", list[idx]); return list[idx]; },
+      next: function () { if (idx === 0) firstDown(); idx = (idx + 1) % list.length; return list[idx]; },
       label: function (h) { try { return new URL(h || list[idx]).hostname; } catch (e) { return h; } },
       // a relay: an address that isn't one of ours (the page opened from a relay's own domain)
       isRelay: function () { return CONFIG.HOSTS.indexOf(list[idx]) === -1; },
       pick: function () {
         if (list.length < 2 || !Promise.any) return Promise.resolve(list[idx]);
-        // the last host that worked gets a head start, so most people stay where they were
-        return Promise.any(list.map(function (h, i) { return probe(h, i === idx ? 0 : 400); }))
-          .then(function (h) { idx = list.indexOf(h); store.set("raadio.host", h); return h; })
+        // the first gets a head start: another is used only if it hasn't answered by then (or
+        // at once if it's refused, or was down last time). It takes over again when it answers.
+        var first = probe(list[0], 0), answered = false;
+        first.then(function () { answered = true; firstUp(); }, function () { /* see below */ });
+        var late = new Promise(function (go) { if (down) go(); else { setTimeout(go, 2500); first.catch(go); } });
+        return Promise.any([first].concat(list.slice(1).map(function (h) { return late.then(function () { return probe(h, 0); }); })))
+          .then(function (h) { if (!answered) { firstDown(); idx = list.indexOf(h); } return list[idx]; })
           .catch(function () { return list[idx]; });
       }
     };
@@ -1126,7 +1142,7 @@
       // (back on screen with this try hearing nothing: it's let go and the next
       // one starts now, not up to 9 s later. A phone cuts a page's network in the background,
       // and a try made then just hangs.)
-      var mine = stuckTry = function () { if (Date.now() - lastData > 2000) fail("timeout"); };
+      var mine = stuckTry = function (now) { if (now || Date.now() - lastData > 2000) fail("timeout"); };
       function cleanup() { if (stuckTry === mine) stuckTry = null; clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
         if (settled) return; settled = true; cleanup();
@@ -1612,6 +1628,8 @@
       toDevice: function (t) { return t + srv.off; },
       dbg: function () { var el = cur; return { sp: streamPos(el), target: srv.sync && srv.clock != null ? syncTarget() : null, synced: synced, lag: lag(el), safe: safeLag(el), onClock: onClock(el), ct0: el._ct0, ct: el.currentTime, edge0: el._edge0, burst: el._burst, srv: srv, delay: CONFIG.SERVER_DELAY_S, src: el.src, rate: el.playbackRate}; },
       isOn: function () { return wanted; },
+      // (another address is used now: a try still waiting on the old one starts over on it)
+      moved: function () { if (connecting && stuckTry) { kicked = true; stuckTry(true); kicked = false; } },
       isPaused: function () { return !!interrupted || !audible(cur); },
       opus: function () { return useOpus; },
       // Seconds between a moment being due on the server and this listener hearing it:
@@ -7639,7 +7657,7 @@
     });
   }
   if (!navigator.onLine) { setState("offline"); setStatus("Offline — music resumes when you reconnect"); }
-  hosts.pick();
+  (function () { var was = hosts.current(); hosts.pick().then(function (h) { if (h !== was) engine.moved(); }); })();
   perf.refine();
   /* ---------------- Flamingo artwork ----------------
      One set of drawings for every flamingo on the page (the flock in the background, the
