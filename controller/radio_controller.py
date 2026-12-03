@@ -1596,11 +1596,11 @@ async def track_gain(path: str) -> float:
 
 
 from better_copy import BetterCopy            # noqa: E402
-BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m))
+BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m), DB_FILE)
 
 
 HURRY_BEFORE = 30              # seconds before a song ends: the next one had better be ready now
-REQUEST_WAIT = 8               # seconds the music waits for a song that isn't, with another one ready
+REQUEST_WAIT = 0               # seconds the music waits for a song that isn't, with another one ready: never
 _lengths = {}                  # path -> its length in seconds, as Telegram says
 
 
@@ -1622,7 +1622,11 @@ async def fetch_next(queue: TrackQueue):
         forget_track(msg_id)
         raise RuntimeError(f"Message {msg_id} has no audio any more")
     want = getattr(message.audio, "file_size", 0) or 0
+    known = await BETTER.known(msg_id, title, message.audio)   # (its better copy, found before: straight away)
     for _attempt in range(3):
+        if known:
+            path, got = known, os.path.getsize(known)
+            break
         path = await TG_APP.download_media(message.audio.file_id, file_name=str(DOWNLOAD_DIR) + "/")
         # a download cut short plays as a song that suddenly stops: check it's all there
         got = os.path.getsize(path) if path and os.path.exists(path) else 0
@@ -1635,7 +1639,7 @@ async def fetch_next(queue: TrackQueue):
             pass
     else:
         raise RuntimeError(f"Track {msg_id} wouldn't download completely")
-    better = await BETTER.of(msg_id, title, artist, message.audio, path)
+    better = path if known else await BETTER.of(msg_id, title, artist, message.audio, path)
     if better != path:                 # (the same song in better quality: that file plays)
         try:
             os.remove(path)

@@ -14,13 +14,16 @@ A copy has to pass all of these:
      a small MP3 leaves in faint treble (see holes)
 
 Whatever goes wrong, or takes too long, the channel's own file plays. Files are only kept as
-long as the channel's are: they're deleted after they play.
+long as the channel's are: they're deleted after they play. Where a better copy was found (the chat's
+and the message's numbers, nothing else) is kept in a small table, so next time it's fetched
+straight away.
 """
 import array
 import asyncio
 import math
 import os
 import re
+import sqlite3
 import time
 import unicodedata
 
@@ -31,6 +34,7 @@ utils.MIN_CHANNEL_ID = min(utils.MIN_CHANNEL_ID, -1007852516352)
 
 TAKES_AT_MOST = 150                   # seconds for all of it (search, download, comparing): a small server needs
                                       # time, and it's cut short when the song is needed (hurry)
+KNOWN_AT_MOST = 60                    # seconds to fetch one found before
 BIGGEST = 60_000_000                  # bytes
 LENGTH_WITHIN = 3                     # seconds
 BETTER_BY = 1.2
@@ -201,7 +205,8 @@ def same_recording(a, b, per_s=20, shift_s=3):
 class BetterCopy:
     """chat: an invite link, @name or id of a chat the station's Telegram account is in."""
 
-    def __init__(self, app, chat, folder, track_of):
+    def __init__(self, app, chat, folder, track_of, db=None):
+        self.db = db
         self.app, self.chat, self.folder, self.track_of = app, chat.strip(), folder, track_of
         self.id, self.again_at = None, 0.0
         self.waiting = False           # the station is waiting for the next song: no time for this
@@ -237,6 +242,62 @@ class BetterCopy:
         finally:
             task.cancel()
             self.tasks.discard(task)
+
+    # ---- where better copies were found: (song, its file's size) -> (chat, message, its size) ----
+    def _sql(self, sql, *args):
+        if not self.db:
+            return None
+        try:
+            with sqlite3.connect(self.db, timeout=10) as c:
+                c.execute("CREATE TABLE IF NOT EXISTS better_copies (msg_id INTEGER, size INTEGER, chat INTEGER, "
+                          "copy_id INTEGER, copy_size INTEGER, found_at REAL, PRIMARY KEY (msg_id, size))")
+                return c.execute(sql, args).fetchone()
+        except sqlite3.Error as e:
+            print(f"Better copy: {e}")
+            return None
+
+    async def known(self, msg_id, title, audio):
+        """The better copy found before, downloaded, or None (then: the channel's file, and of)."""
+        size = getattr(audio, "file_size", 0) or 0
+        if not self.chat or not self.db or not size:
+            return None
+        row = await asyncio.to_thread(self._sql, "SELECT chat, copy_id, copy_size FROM better_copies WHERE msg_id = ? AND size = ?", msg_id, size)
+        if not row:
+            return None
+        want = None
+        try:
+            async with asyncio.timeout(KNOWN_AT_MOST):
+                if await self._open() != row[0]:
+                    return None                    # (another chat now, or not reachable)
+                m = await self.app.get_messages(row[0], row[1])
+                a = getattr(m, "audio", None)
+                if not a or (a.file_size or 0) != row[2]:
+                    await asyncio.to_thread(self._sql, "DELETE FROM better_copies WHERE msg_id = ? AND size = ?", msg_id, size)
+                    print(f"Better copy: {title}: the one found before has gone")
+                    return None
+                want = self._path(msg_id, m)
+                got = await self.app.download_media(a.file_id, file_name=want)
+                if got and os.path.getsize(got) >= row[2]:
+                    print(f"Better copy: {title}: the one found before, {rate(a):.0f} kbit/s")
+                    want = None
+                    return got
+        except Exception as e:
+            print(f"Better copy: {title}: the one found before: {type(e).__name__}")
+        finally:
+            self._drop(want)
+        return None
+
+    def _path(self, msg_id, m):
+        ext = os.path.splitext(os.path.basename(m.audio.file_name or ""))[1] or ".audio"
+        return os.path.join(str(self.folder), f"{msg_id}-better-{m.id}{ext}")
+
+    @staticmethod
+    def _drop(path):
+        for f in (path, path + ".temp") if path else ():
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
     async def _open(self):
         if self.id is None and time.time() >= self.again_at:
@@ -295,8 +356,7 @@ class BetterCopy:
         # (the best two: the first may turn out to be another recording, or blown up)
         ours = None
         for m in sorted(found.values(), key=lambda m: -rate(m.audio))[:2]:
-            ext = os.path.splitext(os.path.basename(m.audio.file_name or ""))[1] or ".audio"
-            want, kept = os.path.join(str(self.folder), f"{msg_id}-better-{m.id}{ext}"), False
+            want, kept = self._path(msg_id, m), False
             try:
                 got = await self.app.download_media(m.audio.file_id, file_name=want)
                 if not got or os.path.getsize(got) < (m.audio.file_size or 0):
@@ -312,13 +372,11 @@ class BetterCopy:
                     print(f"Better copy: {title}: bigger, but no more detail in it")
                     continue
                 kept = True
+                await asyncio.to_thread(self._sql, "INSERT OR REPLACE INTO better_copies VALUES (?, ?, ?, ?, ?, ?)",
+                                        msg_id, getattr(audio, "file_size", 0) or 0, chat, m.id, m.audio.file_size, time.time())
                 print(f"Better copy: {title}: {have:.0f} -> {rate(m.audio):.0f} kbit/s")
                 return got
             finally:
                 if not kept:
-                    for f in (want, want + ".temp"):
-                        try:
-                            os.remove(f)
-                        except OSError:
-                            pass
+                    self._drop(want)
         return None

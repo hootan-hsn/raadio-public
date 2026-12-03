@@ -264,3 +264,45 @@ def test_old_recordings_at_another_loudness(songs, tmp_path):
     assert got["louder.mp3"] and got["quieter.mp3"]
     for k in ("louder", "quieter", "squashed"):
         assert not got[f"{k}again.mp3"], (k, L["96.mp3"], L[f"{k}again.mp3"])
+
+
+@needs_ffmpeg
+def test_a_better_copy_found_once_is_fetched_straight_away_next_time(songs, tmp_path, capsys):
+    import sqlite3
+    app = App(songs, [entry(songs, "high.mp3")])
+    d = tmp_path / "d"
+    d.mkdir()
+    db = str(tmp_path / "x.db")
+    mine = d / "7-song.mp3"
+    shutil.copy(songs / "low.mp3", mine)
+
+    async def get_messages(chat, i):
+        return NS(id=i, audio=NS(**{**vars(app.files[i][1]), "file_id": i})) if i < len(app.files) else NS(audio=None)
+    app.get_messages = get_messages
+
+    def new():
+        return bc.BetterCopy(app, "https://t.me/+secret", d, lambda m: (m.id, "Song", "Ann"), db)
+    assert asyncio.run(new().known(7, "Song", audio(96))) is None
+    assert asyncio.run(new().of(7, "Song", "Ann", audio(96), str(mine))).endswith("7-better-0.mp3")
+    n = len(app.queries)
+    (d / "7-better-0.mp3").unlink()
+    got = asyncio.run(new().known(7, "Song", audio(96)))          # (a restart later: no search)
+    assert got.endswith("7-better-0.mp3") and len(app.queries) == n
+    assert asyncio.run(new().known(7, "Song", audio(97))) is None       # (another file in the channel now)
+    assert asyncio.run(new().known(8, "Song", audio(96))) is None
+    with sqlite3.connect(db) as c:                                # (numbers only)
+        assert all(isinstance(v, (int, float)) for v in c.execute("SELECT * FROM better_copies").fetchone())
+    Path(got).unlink()
+    good = app.download_media
+
+    async def broken(file_id, file_name):
+        Path(file_name).write_bytes(b"half")
+        raise OSError("line down")
+    app.download_media = broken
+    assert asyncio.run(new().known(7, "Song", audio(96))) is None and [p.name for p in d.iterdir()] == ["7-song.mp3"]
+    app.download_media = good
+    app.files.clear()                                             # (deleted from the chat: forgotten)
+    assert asyncio.run(new().known(7, "Song", audio(96))) is None
+    with sqlite3.connect(db) as c:
+        assert c.execute("SELECT count(*) FROM better_copies").fetchone()[0] == 0
+    assert "secret" not in capsys.readouterr().out
