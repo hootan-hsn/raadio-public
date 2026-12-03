@@ -5,8 +5,8 @@ for in that chat, and its file is played instead when it's the same recording in
 quality. The song stays the channel's in every other way: its id, name, likes and tier.
 
 A copy has to pass all of these:
-  1. the same name: the same words in title and artist (a remix, live or slowed version isn't)
-  2. the same length, within 3 s
+  1. the same name, give or take a letter or a guest singer (a remix, live or slowed version isn't)
+  2. the same length, within 3 s (measured on the files as well)
   3. clearly more data: a fifth more bitrate (counting what each format does with it)
   4. the same recording: the loudness of both files rises and falls together
   5. real detail the channel's file lost: more at the very top of the treble, and no less of
@@ -22,6 +22,7 @@ import os
 import re
 import time
 import unicodedata
+from difflib import SequenceMatcher
 
 from pyrogram import enums, utils
 
@@ -55,16 +56,40 @@ def words(text):
     return [w for w in re.sub(r"[\W_]+", " ", t).split() if w not in _JOINING]
 
 
+# (words that make it another version: they have to be the same on both sides)
+_VERSION = {"remix", "mix", "live", "slowed", "reverb", "sped", "speed", "nightcore", "instrumental", "acoustic", "cover",
+            "karaoke", "demo", "edit", "extended", "version", "mashup", "rework", "bootleg", "unplugged", "acapella", "8d",
+            "orchestral", "remaster", "remastered", "dub", "guitar", "piano", "intro", "outro", "skit"}
+
+
+def _close(a, b, by=0.85):
+    return SequenceMatcher(None, a, b).ratio() >= by
+
+
 def same_name(a, b):
-    """Whether two (title, artist) are one song. A missing artist matches only another
-    missing one: a title alone is many songs."""
-    ta, aa, tb, ab = (set(words(x)) for x in (*a, *b))
-    return bool(ta and tb and aa and ab and ta | aa == tb | ab and ta & tb) or bool(ta and not aa and not ab and ta == tb)
+    """Whether two (title, artist) may be one song: the same title give or take a letter, the
+    same kind of version, and a singer in common (spelt a little differently, or others added;
+    a missing one is let through). The sound decides for good (same_recording)."""
+    ta, aa, tb, ab = (words(x) for x in (*a, *b))
+    singers = set(aa) | set(ab)
+    ca, cb = ([w for w in t if w not in singers] or t for t in (ta, tb))
+    if not ca or not cb:
+        return False
+    for kind in (lambda w: w in _VERSION, str.isdigit):
+        if {w for w in ca if kind(w)} != {w for w in cb if kind(w)}:
+            return False
+    x, y = " ".join(ca), " ".join(cb)
+    if set(ca) != set(cb) and not (min(len(x), len(y)) >= 6 and _close(x, y, 0.88)):
+        return False
+    if not aa or not ab:
+        return True
+    return any(p == q or (min(len(p), len(q)) >= 4 and _close(p, q, 0.8)) for p in aa + ta for q in ab)\
+        or any(p == q for p in aa for q in tb)
 
 
-def rate(audio):
+def rate(audio, seconds=None):
     """A Telegram audio's quality as MP3 kbit/s: newer formats do more with the same data."""
-    seconds = getattr(audio, "duration", 0) or 0
+    seconds = getattr(audio, "duration", 0) or seconds or 0
     if not seconds:
         return 0.0
     kbps = (getattr(audio, "file_size", 0) or 0) * 8 / seconds / 1000
@@ -209,12 +234,12 @@ class BetterCopy:
         """Why a copy isn't worth downloading (None: it is)."""
         if not same_name(song, (theirs[1], theirs[2])):
             return "another name"
-        if not length or abs((audio.duration or 0) - length) > LENGTH_WITHIN:
+        if not length or (audio.duration and abs(audio.duration - length) > LENGTH_WITHIN):   # (none given: measured later)
             return f"another length ({audio.duration or 0} s, not {length} s)"
         if not 0 < (audio.file_size or 0) <= BIGGEST:
             return "too big"
-        if rate(audio) < have * BETTER_BY:
-            return f"not better ({have:.0f} and {rate(audio):.0f} kbit/s)"
+        if rate(audio, length) < have * BETTER_BY:
+            return f"not better ({have:.0f} and {rate(audio, length):.0f} kbit/s)"
         return None
 
     @staticmethod
@@ -236,7 +261,7 @@ class BetterCopy:
         for q in dict.fromkeys((" ".join(aw[:4] + tw), " ".join(tw))):
             if not q:
                 continue
-            async for m in self.app.search_messages(chat, query=q, filter=enums.MessagesFilter.AUDIO, limit=50):
+            async for m in self.app.search_messages(chat, query=q, filter=enums.MessagesFilter.AUDIO, limit=100):
                 t = self.track_of(m)
                 if not t or not m.audio:
                     continue
@@ -247,9 +272,9 @@ class BetterCopy:
                 break
         if not found:
             print(f"Better copy: {title}: kept the channel's: {self._reason(seen)}")
-        # (the best two: the first may turn out to be another recording, or blown up)
+        # (the best three: the first may turn out to be another recording, or blown up)
         ours = None
-        for m in sorted(found.values(), key=lambda m: -rate(m.audio))[:2]:
+        for m in sorted(found.values(), key=lambda m: -rate(m.audio, length))[:3]:
             ext = os.path.splitext(os.path.basename(m.audio.file_name or ""))[1] or ".audio"
             want, kept = os.path.join(str(self.folder), f"{msg_id}-better-{m.id}{ext}"), False
             try:
@@ -258,7 +283,14 @@ class BetterCopy:
                     print(f"Better copy: {title}: didn't download whole")
                     continue
                 ours = ours or await listen(path)
-                theirs = await listen(got)
+                try:
+                    theirs = await listen(got)
+                except RuntimeError as e:
+                    print(f"Better copy: {title}: {e}")
+                    continue
+                if abs(len(theirs[0]) - len(ours[0])) > (LENGTH_WITHIN + 1) * 20:
+                    print(f"Better copy: {title}: same name, really another length")
+                    continue
                 if not await asyncio.to_thread(same_recording, ours[0], theirs[0]):
                     print(f"Better copy: {title}: same name, another recording")
                     continue
@@ -266,7 +298,7 @@ class BetterCopy:
                     print(f"Better copy: {title}: bigger, but no more detail in it")
                     continue
                 kept = True
-                print(f"Better copy: {title}: {have:.0f} -> {rate(m.audio):.0f} kbit/s")
+                print(f"Better copy: {title}: {have:.0f} -> {rate(m.audio, length):.0f} kbit/s")
                 return got
             finally:
                 if not kept:
