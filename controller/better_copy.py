@@ -29,7 +29,8 @@ from pyrogram import enums, utils
 # (Pyrogram 2.0.106 refuses the ids Telegram gives newer groups)
 utils.MIN_CHANNEL_ID = min(utils.MIN_CHANNEL_ID, -1007852516352)
 
-TAKES_AT_MOST = 60                    # seconds for all of it (search, download, comparing)
+TAKES_AT_MOST = 150                   # seconds for all of it (search, download, comparing): a small server needs
+                                      # time, and it's cut short when the song is needed (hurry)
 BIGGEST = 60_000_000                  # bytes
 LENGTH_WITHIN = 3                     # seconds
 BETTER_BY = 1.2

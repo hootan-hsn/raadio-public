@@ -1599,6 +1599,21 @@ from better_copy import BetterCopy            # noqa: E402
 BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m))
 
 
+HURRY_BEFORE = 30              # seconds before a song ends: the next one had better be ready now
+REQUEST_WAIT = 8               # seconds the music waits for a song that isn't, with another one ready
+_lengths = {}                  # path -> its length in seconds, as Telegram says
+
+
+async def _hurry_near_end(path):
+    """While a song plays: shortly before its end, if the next one is still being readied (a
+    request made late), no more looking for a better copy of it."""
+    length = _lengths.pop(path, 0)
+    if length:
+        await asyncio.sleep(max(0, length - HURRY_BEFORE))
+        if COMING and not COMING[0].done():
+            BETTER.hurry()
+
+
 async def fetch_next(queue: TrackQueue):
     """Pick the next track and download it. Runs in the background while music plays."""
     msg_id, title, artist = await queue.next()
@@ -1629,6 +1644,9 @@ async def fetch_next(queue: TrackQueue):
         path = better
     await track_gain(path)             # its loudness, measured before it plays
     VIBE.start(str(msg_id), path)      # the waveform's data (one heavy job at a time, not both at once)
+    _lengths[path] = getattr(message.audio, "duration", 0) or 0
+    while len(_lengths) > 20:
+        _lengths.pop(next(iter(_lengths)))
     return msg_id, title, artist, path
 
 
@@ -2187,13 +2205,19 @@ async def radio_step(bc: Broadcaster, queue: TrackQueue, st):
         await flush_blend(bc)          # (no next song to blend into yet: the last one fades out)
     if not pending.done():
         BETTER.hurry()                 # (it's needed now: the channel's own file)
+    give_up = time.monotonic() + REQUEST_WAIT
     try:
-        await bc.pump_until(pending, stop=lambda: STUDIO.has_due() or LIVE.on_air() is not None)
+        await bc.pump_until(pending, stop=lambda: STUDIO.has_due() or LIVE.on_air() is not None
+                            or (time.monotonic() > give_up and any(map(_ready, COMING))))
     finally:
         BETTER.calm()
     if not pending.done():
-        return
-    COMING.pop(0)
+        if STUDIO.has_due() or LIVE.on_air() is not None:
+            return
+        pending = next((t for t in COMING if _ready(t)), None)   # (rather than silence: the one that is ready)
+        if pending is None:
+            return
+    COMING.remove(pending)
     top_up(queue)                      # the next one starts coming while this one plays
     try:
         msg_id, title, artist, path = pending.result()
@@ -2219,7 +2243,11 @@ async def radio_step(bc: Broadcaster, queue: TrackQueue, st):
     await asyncio.to_thread(log_track_start, msg_id, title, queue.reasons.get(msg_id, "rotation"))
 
     try:
-        outcome = await play_file(bc, path, blend=True)
+        near_end = asyncio.create_task(_hurry_near_end(path))
+        try:
+            outcome = await play_file(bc, path, blend=True)
+        finally:
+            near_end.cancel()
         fut = skip_turn["fut"]
         if fut is not None and not fut.done():
             skip_turn["at"] = time.time() + bc.ahead() if outcome == "skipped" else 0.0
