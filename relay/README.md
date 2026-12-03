@@ -28,8 +28,8 @@ listener in Iran ──HTTPS──▶ relay (radio.example.ir)  ──HTTP, one 
 |---|---|
 | Disk | About 60 MB: packages ~40 MB, cached player page ~5 MB (capped at 200 MB), logs a few MB. Studio files are never stored here. |
 | Memory | About 30–50 MB. CPU: hardly any (nothing is re-encoded). |
-| Traffic out (inside Iran) | Per listener: ~29 MB an hour on HQ, ~14 MB on Saver. |
-| Traffic in (from abroad) | Per stream in use, however many listeners: Opus 29 MB an hour (HQ) or 14 (Saver), MP3 58 (HQ) or 29 (Saver). Plus studio uploads passing through. |
+| Traffic out (inside Iran) | Per listener: ~36 MB an hour on HQ, ~14 MB on Saver. |
+| Traffic in (from abroad) | Per stream in use, however many listeners: Opus 36 MB an hour (HQ) or 14 (Saver), MP3 72 (HQ) or 29 (Saver). Plus studio uploads passing through. |
 
 ## On the relay server (your friend)
 

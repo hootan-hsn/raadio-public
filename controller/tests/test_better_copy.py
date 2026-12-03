@@ -1,0 +1,174 @@
+"""Better copies (better_copy.py): only the same recording, in really better quality, and
+never at the cost of the music waiting."""
+import asyncio
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import pytest                                               # noqa: E402
+
+import better_copy as bc                                    # noqa: E402
+
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
+
+
+@pytest.mark.parametrize("a,b", [
+    (("One Of The Girls", "The Weeknd"), ("𝑶𝒏𝒆 𝑶𝒇 𝑻𝒉𝒆 𝑮𝒊𝒓𝒍𝒔", "the weeknd")),
+    (("Song (feat. Bob)", "Ann"), ("Song", "Ann ft. Bob")),
+    (("Song", "Ann & Bob"), ("Song (Official Audio) @chan", "Ann, Bob")),
+    (("كيميا", "ابي"), ("کیمیا", "ابی")),
+    (("Beyoncé's Halo", "Beyoncé"), ("Beyonces Halo", "Beyonce")),
+])
+def test_one_song_written_two_ways(a, b):
+    assert bc.same_name(a, b) and bc.same_name(b, a)
+
+
+@pytest.mark.parametrize("b", [
+    ("Song (Remix)", "Ann"), ("Song (Live)", "Ann"), ("Song slowed + reverb", "Ann"),
+    ("Song", "Bob"), ("Song 2", "Ann"), ("Song", ""), ("", "Ann"), ("Songs", "Ann"), ("Song Instrumental", "Ann"),
+])
+def test_another_version_or_singer_isnt_it(b):
+    assert not bc.same_name(("Song", "Ann"), b)
+
+
+def audio(kbps, seconds=40, ext="mp3", **k):
+    return NS(duration=seconds, file_size=int(kbps * 125 * seconds), mime_type="", file_name=f"a.{ext}", file_id="f", **k)
+
+
+def test_rates():
+    assert bc.rate(audio(900, ext="flac")) > bc.rate(audio(320)) > bc.rate(audio(128))
+    assert bc.rate(audio(500)) == 320 and bc.rate(audio(128, 0)) == 0
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *[str(a) for a in args]], check=True)
+
+
+@pytest.fixture(scope="module")
+def songs(tmp_path_factory):
+    """Noise whose loudness jumps about (two 'songs'), and copies of the first."""
+    d = tmp_path_factory.mktemp("songs")
+
+    def make(name, seed):
+        import random
+        r, parts = random.Random(seed), []
+        for _ in range(80):
+            parts.append(r.choice([0.02, 0.1, 0.3, 0.6, 0.9]))
+        vol = "+".join(f"between(t,{i * .5},{i * .5 + .4999})*{v}" for i, v in enumerate(parts))
+        ff("-f", "lavfi", "-i", f"anoisesrc=c=pink:a=0.8:d=40:r=44100:seed={seed}", "-af", f"volume='{vol}':eval=frame",
+           "-ac", "2", d / name)
+    make("one.wav", 1)
+    make("two.wav", 2)
+    ff("-i", d / "one.wav", "-b:a", "96k", d / "low.mp3")
+    ff("-i", d / "one.wav", "-b:a", "320k", d / "high.mp3")
+    ff("-i", d / "one.wav", "-af", "adelay=1500:all=1,volume=0.6", d / "later.flac")
+    ff("-i", d / "one.wav", "-af", "asetrate=43000,aresample=44100", "-t", "40", d / "slowed.wav")
+    ff("-i", d / "one.wav", "-af", "lowpass=f=9000,lowpass=f=9000,lowpass=f=9000", "-b:a", "320k", d / "blown.mp3")
+    return d
+
+
+@needs_ffmpeg
+def test_same_recording_or_not(songs):
+    async def go():
+        return {f.name: await bc.listen(str(f)) for f in songs.iterdir()}
+    L = asyncio.run(go())
+    for same in ("high.mp3", "later.flac", "blown.mp3"):
+        assert bc.same_recording(L["low.mp3"][0], L[same][0]), same
+    for other in ("two.wav", "slowed.wav"):
+        assert not bc.same_recording(L["low.mp3"][0], L[other][0]), other
+
+
+class App:
+    """Telegram, with these files in the chat."""
+
+    def __init__(self, songs, files, member=True, slow=0.0):
+        self.songs, self.files, self.member, self.slow, self.queries = songs, files, member, slow, []
+
+    async def get_chat(self, ref):
+        return NS(id=-100) if self.member else NS(title="preview")
+
+    async def search_messages(self, chat, query="", filter=None, limit=0):
+        self.queries.append(query)
+        for i, (_f, a) in enumerate(self.files):
+            yield NS(id=i, audio=NS(**{**vars(a), "file_id": i}))
+
+    async def download_media(self, file_id, file_name):
+        await asyncio.sleep(self.slow)
+        shutil.copy(self.songs / self.files[file_id][0], file_name)
+        return file_name
+
+
+def run(app, songs, tmp_path, have=None, before=None, name=("Song", "Ann")):
+    mine = tmp_path / "7-song.mp3"
+    shutil.copy(songs / "low.mp3", mine)
+    b = bc.BetterCopy(app, "https://t.me/+secret", tmp_path, lambda m: (m.id, "Song", "Ann"))
+
+    async def go():
+        if before:
+            before(b)
+        return await b.of(7, *name, have or audio(96), str(mine))
+    got = asyncio.run(go())
+    assert mine.exists()
+    if got == str(mine):               # (nothing left behind)
+        assert [p.name for p in tmp_path.iterdir()] == ["7-song.mp3"]
+        return None
+    return Path(got)
+
+
+def entry(songs, f, kbps=320, ext="mp3", **k):
+    a = audio(kbps, ext=ext, **k)
+    a.file_size = (songs / f).stat().st_size if not k else a.file_size
+    return f, a
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("f,ok", [("high.mp3", True), ("two.wav", False), ("slowed.wav", False), ("blown.mp3", False)])
+def test_only_a_better_copy_of_the_same_recording_plays(songs, tmp_path, f, ok):
+    got = run(App(songs, [entry(songs, f, ext=f[-3:])]), songs, tmp_path)
+    assert (got is not None) == ok
+
+
+@needs_ffmpeg
+def test_the_second_best_when_the_best_is_another_recording(songs, tmp_path):
+    got = run(App(songs, [entry(songs, "high.mp3"), entry(songs, "two.wav", ext="wav")]), songs, tmp_path)
+    assert got and got.name.startswith("7-better-0")
+
+
+def test_not_better_or_not_the_same_length_isnt_downloaded(tmp_path):
+    (tmp_path / "s").mkdir()
+    (tmp_path / "d").mkdir()
+    (tmp_path / "s" / "low.mp3").write_bytes(b"x")
+    for a in (audio(100), audio(320, 50), audio(320, 0)):
+        app = App(tmp_path / "s", [("missing.mp3", a)])
+        assert run(app, tmp_path / "s", tmp_path / "d", have=audio(96)) is None
+
+
+def test_not_in_the_chat_is_tried_again_later_not_every_song(tmp_path, capsys):
+    (tmp_path / "s").mkdir()
+    (tmp_path / "d").mkdir()
+    (tmp_path / "s" / "low.mp3").write_bytes(b"x")
+    assert run(App(tmp_path / "s", [], member=False), tmp_path / "s", tmp_path / "d") is None
+    out = capsys.readouterr().out
+    assert "isn't in that chat" in out and "secret" not in out
+
+
+def test_errors_and_slow_chats_leave_the_channels_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(bc, "TAKES_AT_MOST", 0.3)
+    (tmp_path / "s").mkdir()
+    (tmp_path / "d").mkdir()
+    (tmp_path / "s" / "low.mp3").write_bytes(b"x")
+    s, d = tmp_path / "s", tmp_path / "d"
+    t0 = time.time()
+    assert run(App(s, [("low.mp3", audio(320))], slow=30), s, d) is None
+    assert run(App(s, [("missing.mp3", audio(320))]), s, d) is None
+    # the station needs the song now, before it starts and halfway
+    assert run(App(s, [("low.mp3", audio(320))], slow=30), s, d, before=lambda b: b.hurry()) is None
+    monkeypatch.setattr(bc, "TAKES_AT_MOST", 30)
+    assert run(App(s, [("low.mp3", audio(320))], slow=30), s, d,
+               before=lambda b: asyncio.get_running_loop().call_later(0.2, b.hurry)) is None
+    assert time.time() - t0 < 12

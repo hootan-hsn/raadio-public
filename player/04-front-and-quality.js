@@ -87,7 +87,7 @@
   function showQuality() {
     if (!qualityBtn) return;
     var saver = engine.quality() === "saver";
-    var mb = engine.opus() ? { hq: 29, saver: 14 } : { hq: 58, saver: 29 };   // per hour
+    var mb = engine.opus() ? { hq: 36, saver: 14 } : { hq: 72, saver: 29 };   // per hour
     setText(qualityBtn, saver ? "Saver" : "HQ");
     qualityBtn.setAttribute("aria-pressed", saver ? "false" : "true");
     qualityBtn.title = saver

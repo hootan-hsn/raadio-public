@@ -29,7 +29,7 @@ account needed to listen.
 
 ## Features
 
-- **Live streaming** in Opus (64k HQ, 32k Saver) and MP3 (128k), with quality switching and
+- **Live streaming** in Opus (80k HQ, 32k Saver) and MP3 (160k), with quality switching and
   an automatic drop to Saver on weak connections
 - **Clean sound:** every song is leveled to -14 LUFS (EBU R128) and otherwise left as uploaded
 - **Dislikes and likes** with per-device and per-address limits: enough dislikes skip a song,
@@ -130,6 +130,15 @@ start of longer ones); studio users can edit, remove or add notes and words.
   holds through the change.
 - **In sync:** `/now-playing` carries the encoder's clock (`edge`, `clock`), so each player knows
   which moment it's hearing and turns `lands_at` into its own time.
+
+## Better copies
+
+With `BETTER_COPY_CHAT` in `.env` (an invite link, @name or id of a chat the station's Telegram
+account is in), each song picked from the channel is looked for there. A copy plays instead only
+if its name, length and recording are the same and its quality is clearly better; a bigger file
+with less treble isn't. The song's id, name, likes and tier stay the channel's. If nothing is
+found, or it isn't ready when the song is needed, the channel's file plays
+(`controller/better_copy.py`). The log says which songs were swapped ("Better copy: ...").
 
 ## AWS
 

@@ -165,8 +165,8 @@
     // go by these figures.
     function streamInfo(url) {
       var ogg = /\.opus/.test(url), small = /-lite\./.test(url);
-      var kbit = ogg ? (small ? 32 : 64) : (small ? 64 : 128);
-      var bytes = ogg ? (small ? 128000 : 256000) : (small ? 152000 : 176000);
+      var kbit = ogg ? (small ? 32 : 80) : (small ? 64 : 160);
+      var bytes = ogg ? (small ? 128000 : 320000) : (small ? 152000 : 192000);
       return { ogg: ogg, kbit: kbit, bytes: bytes, burst: ogg ? (small ? 30.1 : 29.8) : bytes * 8 / 1000 / kbit };
     }
     function burstSeconds() { return streamInfo(streamUrl()).burst; }

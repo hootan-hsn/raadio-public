@@ -1,0 +1,238 @@
+"""A better copy of the song about to play, from a second Telegram chat (BETTER_COPY_CHAT).
+
+The channel decides what plays. Once a song is picked and downloaded, the same song is looked
+for in that chat, and its file is played instead when it's the same recording in better
+quality. The song stays the channel's in every other way: its id, name, likes and tier.
+
+A copy has to pass all of these:
+  1. the same name: the same words in title and artist (a remix, live or slowed version isn't)
+  2. the same length, within 3 s
+  3. clearly more data: a fifth more bitrate (counting what each format does with it)
+  4. the same recording: the loudness of both files rises and falls together
+  5. no less treble than the channel's file (a small file blown up to 320k isn't better)
+
+Whatever goes wrong, or takes too long, the channel's own file plays. Files are only kept as
+long as the channel's are: they're deleted after they play.
+"""
+import array
+import asyncio
+import math
+import os
+import re
+import time
+import unicodedata
+
+from pyrogram import enums, utils
+
+# (Pyrogram 2.0.106 refuses the ids Telegram gives newer groups)
+utils.MIN_CHANNEL_ID = min(utils.MIN_CHANNEL_ID, -1007852516352)
+
+TAKES_AT_MOST = 60                    # seconds for all of it (search, download, comparing)
+BIGGEST = 60_000_000                  # bytes
+LENGTH_WITHIN = 3                     # seconds
+BETTER_BY = 1.2
+RETRY_CHAT = 3600                     # seconds before a chat that couldn't be opened is tried again
+
+_LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه",
+                          "‌": " ", "ـ": None})
+_NOISE = re.compile(r"@\w+|https?://\S+|\b(?:www|t)\.\S+"
+                    r"|\bofficial (?:music )?(?:audio|video|lyrics? video)\b|\b(?:lyrics?|audio) video\b"
+                    r"|\b\d{2,4} ?kbps\b|\.(?:mp3|m4a|aac|ogg|opus|flac|wav)\b")
+_JOINING = {"feat", "ft", "featuring", "and", "x", "with"}
+
+
+def words(text):
+    """A name's words, whichever way it's written: case, accents, fancy letters, punctuation
+    and site tags don't count, every other word does ("remix", "live", "slowed")."""
+    t = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text or "").translate(_LETTERS).lower())
+    t = "".join(c for c in t if unicodedata.category(c)[0] != "M")
+    t = re.sub(r"['’`]", "", _NOISE.sub(" ", t))
+    return [w for w in re.sub(r"[\W_]+", " ", t).split() if w not in _JOINING]
+
+
+def same_name(a, b):
+    """Whether two (title, artist) are one song. A missing artist matches only another
+    missing one: a title alone is many songs."""
+    ta, aa, tb, ab = (set(words(x)) for x in (*a, *b))
+    return bool(ta and tb and aa and ab and ta | aa == tb | ab and ta & tb) or bool(ta and not aa and not ab and ta == tb)
+
+
+def rate(audio):
+    """A Telegram audio's quality as MP3 kbit/s: newer formats do more with the same data."""
+    seconds = getattr(audio, "duration", 0) or 0
+    if not seconds:
+        return 0.0
+    kbps = (getattr(audio, "file_size", 0) or 0) * 8 / seconds / 1000
+    kind = f"{getattr(audio, 'mime_type', '') or ''} {getattr(audio, 'file_name', '') or ''}".lower()
+    if "flac" in kind or "wav" in kind:
+        return kbps * 1.0
+    if "opus" in kind or "ogg" in kind:
+        return kbps * 1.5
+    if "m4a" in kind or "mp4" in kind or "aac" in kind:
+        return kbps * 1.25
+    return min(kbps, 320.0)            # (more than an MP3 can hold is its cover picture)
+
+
+async def _run(args):
+    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    try:
+        return await proc.communicate()
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+def _steps(pcm, rate_hz=4000, per_s=20):
+    """The loudness, 20 times a second."""
+    s = array.array("h")
+    s.frombytes(pcm[:len(pcm) // 2 * 2])
+    n = rate_hz // per_s
+    return [math.sqrt(sum(x * x for x in s[i:i + n]) / n) for i in range(0, len(s) - n + 1, n)]
+
+
+async def listen(path):
+    """(loudness steps, treble in dB below the whole) of a file. One low-priority pass."""
+    out, err = await _run((
+        "nice", "-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-threads", "1", "-t", "600", "-i", path,
+        "-vn", "-filter_complex",
+        "[0:a]aformat=channel_layouts=mono,asplit=3[a][b][c];[a]aresample=4000[e];"
+        "[b]astats=measure_overall=RMS_level:measure_perchannel=none[f];"
+        "[c]aresample=44100,highpass=f=16000,highpass=f=16000,astats=measure_overall=RMS_level:measure_perchannel=none[g]",
+        "-map", "[e]", "-f", "s16le", "pipe:1", "-map", "[f]", "-f", "null", "-", "-map", "[g]", "-f", "null", "-"))
+    found = sorted((int(n), -120.0 if v == "-inf" else float(v)) for n, v in
+                   re.findall(r"Parsed_astats_(\d+) @ [^\]]*\] RMS level dB: (-?[0-9.]+|-inf)", err.decode("utf-8", "replace")))
+    if len(found) != 2 or not out:
+        raise RuntimeError(f"couldn't read {os.path.basename(path)}")
+    return await asyncio.to_thread(_steps, out), max(-90.0, found[1][1] - found[0][1])
+
+
+def _alike(a, b):
+    n = len(a)
+    ma, mb = sum(a) / n, sum(b) / n
+    xy = sum((x - ma) * (y - mb) for x, y in zip(a, b, strict=True))
+    xx, yy = sum((x - ma) ** 2 for x in a), sum((y - mb) ** 2 for y in b)
+    return xy / math.sqrt(xx * yy) if xx > 0 and yy > 0 else 0.0
+
+
+def same_recording(a, b, per_s=20, shift_s=3):
+    """Whether two files' loudness moves together from beginning to end (one may start up to
+    3 s later). Each third has to match, so neither another take nor another speed passes."""
+    if min(len(a), len(b)) < 20 * per_s:
+        return False
+    best, at = -1.0, 0
+    for shift in range(-shift_s * per_s, shift_s * per_s + 1):
+        x, y = (a[shift:], b) if shift >= 0 else (a, b[-shift:])
+        n = min(len(x), len(y))
+        c = _alike(x[:n], y[:n])
+        if c > best:
+            best, at = c, shift
+    x, y = (a[at:], b) if at >= 0 else (a, b[-at:])
+    n = min(len(x), len(y))
+    for k in range(3):
+        p, q = x[n * k // 3:n * (k + 1) // 3], y[n * k // 3:n * (k + 1) // 3]
+        if _alike(p, q) < 0.9:
+            return False
+        # (the changes from step to step as well: a slow swell alone makes different songs look alike)
+        if _alike([v - u for u, v in zip(p, p[1:])], [v - u for u, v in zip(q, q[1:])]) < 0.7:
+            return False
+    return True
+
+
+class BetterCopy:
+    """chat: an invite link, @name or id of a chat the station's Telegram account is in."""
+
+    def __init__(self, app, chat, folder, track_of):
+        self.app, self.chat, self.folder, self.track_of = app, chat.strip(), folder, track_of
+        self.id, self.again_at = None, 0.0
+        self.waiting = False           # the station is waiting for the next song: no time for this
+        self.tasks = set()
+
+    def hurry(self):
+        """The station needs the next song now: the channel's file will do."""
+        self.waiting = True
+        for t in self.tasks:
+            t.cancel()
+
+    def calm(self):
+        self.waiting = False
+
+    async def of(self, msg_id, title, artist, audio, path):
+        """The file to play: a better copy's if there is one, else `path`."""
+        if not self.chat or self.waiting:
+            return path
+        task = asyncio.create_task(self._look(msg_id, title, artist, audio, path))
+        self.tasks.add(task)
+        try:
+            await asyncio.wait({task}, timeout=TAKES_AT_MOST)
+            if not task.done():
+                print(f"Better copy: no time for {title}")
+                task.cancel()
+                await asyncio.wait({task})
+            if task.cancelled():
+                return path
+            if task.exception() is not None:
+                print(f"Better copy: {title}: {type(task.exception()).__name__}: {task.exception()}")
+                return path
+            return task.result() or path
+        finally:
+            task.cancel()
+            self.tasks.discard(task)
+
+    async def _open(self):
+        if self.id is None and time.time() >= self.again_at:
+            self.again_at = time.time() + RETRY_CHAT
+            ref = self.chat
+            chat = await self.app.get_chat(int(ref) if re.fullmatch(r"-?\d+", ref) else ref)
+            self.id = getattr(chat, "id", None)      # (a link to a chat it isn't in gives a preview, with no id)
+            # (never the link itself: whoever reads the log could join with it)
+            print("Better copy: chat opened" if self.id is not None
+                  else "Better copy: the station's Telegram account isn't in that chat; join it from the account")
+        return self.id
+
+    async def _look(self, msg_id, title, artist, audio, path):
+        chat = await self._open()
+        if chat is None:
+            return None
+        have, length = rate(audio), getattr(audio, "duration", 0) or 0
+        found = {}
+        tw, aw = words(title), words(artist)
+        for q in dict.fromkeys((" ".join(aw[:4] + tw), " ".join(tw))):
+            if not q:
+                continue
+            async for m in self.app.search_messages(chat, query=q, filter=enums.MessagesFilter.AUDIO, limit=50):
+                t = self.track_of(m)
+                if t and same_name((title, artist), (t[1], t[2])) and length \
+                        and abs((m.audio.duration or 0) - length) <= LENGTH_WITHIN \
+                        and 0 < (m.audio.file_size or 0) <= BIGGEST and rate(m.audio) >= have * BETTER_BY:
+                    found[m.id] = m
+            if found:
+                break
+        # (the best two: the first may turn out to be another recording, or blown up)
+        ours = None
+        for m in sorted(found.values(), key=lambda m: -rate(m.audio))[:2]:
+            ext = os.path.splitext(os.path.basename(m.audio.file_name or ""))[1] or ".audio"
+            want, kept = os.path.join(str(self.folder), f"{msg_id}-better-{m.id}{ext}"), False
+            try:
+                got = await self.app.download_media(m.audio.file_id, file_name=want)
+                if not got or os.path.getsize(got) < (m.audio.file_size or 0):
+                    continue
+                ours = ours or await listen(path)
+                theirs = await listen(got)
+                if not await asyncio.to_thread(same_recording, ours[0], theirs[0]):
+                    print(f"Better copy: {title}: same name, another recording")
+                    continue
+                if theirs[1] < ours[1] - 1.0:
+                    print(f"Better copy: {title}: bigger, but with less treble")
+                    continue
+                kept = True
+                print(f"Better copy: {title}: {have:.0f} -> {rate(m.audio):.0f} kbit/s")
+                return got
+            finally:
+                if not kept:
+                    for f in (want, want + ".temp"):
+                        try:
+                            os.remove(f)
+                        except OSError:
+                            pass
+        return None
