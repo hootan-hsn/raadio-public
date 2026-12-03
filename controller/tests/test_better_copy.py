@@ -23,6 +23,11 @@ needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmp
     (("Song", "Ann & Bob"), ("Song (Official Audio) @chan", "Ann, Bob")),
     (("كيميا", "ابي"), ("کیمیا", "ابی")),
     (("Beyoncé's Halo", "Beyoncé"), ("Beyonces Halo", "Beyonce")),
+    (("Black Swan", "Thom York"), ("Black Swan", "Thom Yorke")),
+    (("Mariella", "Khruangbin"), ("Mariella", "Khruangbin, Leon Bridges")),
+    (("Mariella", "Khruangbin"), ("Mariella (with Leon Bridges)", "Khruangbin & Leon Bridges")),
+    (("Coocooli Koo", "X"), ("Coocooly Koo", "X")),
+    (("Song", "Ann"), ("Song", "")),
 ])
 def test_one_song_written_two_ways(a, b):
     assert bc.same_name(a, b) and bc.same_name(b, a)
@@ -30,7 +35,7 @@ def test_one_song_written_two_ways(a, b):
 
 @pytest.mark.parametrize("b", [
     ("Song (Remix)", "Ann"), ("Song (Live)", "Ann"), ("Song slowed + reverb", "Ann"),
-    ("Song", "Bob"), ("Song 2", "Ann"), ("Song", ""), ("", "Ann"), ("Songs", "Ann"), ("Song Instrumental", "Ann"),
+    ("Song", "Bob"), ("Song 2", "Ann"), ("", "Ann"), ("Tong", "Ann"), ("Song (Acoustic)", "Ann"), ("Another Song", "Ann"), ("Song Instrumental", "Ann"),
 ])
 def test_another_version_or_singer_isnt_it(b):
     assert not bc.same_name(("Song", "Ann"), b)
@@ -146,7 +151,7 @@ def test_not_better_or_not_the_same_length_isnt_downloaded(tmp_path):
     (tmp_path / "s").mkdir()
     (tmp_path / "d").mkdir()
     (tmp_path / "s" / "low.mp3").write_bytes(b"x")
-    for a in (audio(100), audio(320, 50), audio(320, 0)):
+    for a in (audio(100), audio(320, 50)):
         app = App(tmp_path / "s", [("missing.mp3", a)])
         assert run(app, tmp_path / "s", tmp_path / "d", have=audio(96)) is None
 
@@ -210,6 +215,19 @@ def test_the_log_says_why_a_song_kept_the_channels_file(tmp_path, capsys):
     assert "not in the chat (1 others" in said([audio(320)], name=("Other", "Bob"))
     assert "another length (50 s, not 40 s)" in said([audio(320, 50)])
     assert "not better (96 and 100 kbit/s)" in said([audio(320, 50), audio(100)])
+
+
+@needs_ffmpeg
+def test_a_copy_with_no_length_saved_is_measured(songs, tmp_path):
+    f, a = entry(songs, "high.mp3")
+    a.duration = 0
+    assert run(App(songs, [(f, a)]), songs, tmp_path)
+    ff("-i", songs / "one.wav", "-t", "30", "-b:a", "320k", songs / "short.mp3")
+    d = tmp_path / "b"
+    d.mkdir()
+    f, a = entry(songs, "short.mp3")
+    a.duration = 0
+    assert run(App(songs, [(f, a)]), songs, d) is None
 
 
 @needs_ffmpeg
