@@ -27,7 +27,7 @@ from array import array
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pyrogram import Client, enums
 
@@ -1157,6 +1157,8 @@ async def now_playing(request: Request):
         "votes": votes_in(),
         "needed": await votes_needed(),
         "show": current_is_show,
+        # the song's cover is at /api/track/{id}/cover (the phone's notification)
+        "cover": bool(not current_is_show and current_track_id in covers.COVERS),
         "wave": current_wave_key,      # fetch /api/wave/{wave} for the waveform
         # the song lined up next (once it's downloaded), for the flamingo's "next up" message
         "next": ({"title": nxt["title"], "artist": nxt["artist"]}
@@ -1182,6 +1184,15 @@ async def now_playing(request: Request):
         "recent": recent_aired,        # the 5 songs before this one, newest first (the guide's history)
         "likes": len(song_likes),
     }
+
+
+@app.get("/api/track/{track_id}/cover")
+async def track_cover(track_id: int):
+    """A song's cover (covers.py), while it's one of the last few."""
+    jpeg = covers.COVERS.get(track_id)
+    if not jpeg:
+        raise HTTPException(404, "No cover")
+    return Response(jpeg, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.get("/api/wave/{key}")
@@ -1598,6 +1609,19 @@ async def track_gain(path: str) -> float:
 
 
 from better_copy import BetterCopy            # noqa: E402
+import covers                                  # noqa: E402
+
+
+async def cover_thumbnail(audio):
+    """Telegram's small picture of a song, or None."""
+    thumbs = getattr(audio, "thumbs", None)
+    if not thumbs:
+        return None
+    best = max(thumbs, key=lambda t: t.width or 0)
+    got = await TG_APP.download_media(best.file_id, in_memory=True)
+    return bytes(got.getbuffer()) if got else None
+
+
 BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m), DB_FILE)
 
 
@@ -1653,6 +1677,7 @@ async def fetch_next(queue: TrackQueue):
             pass
     else:
         raise RuntimeError(f"Track {msg_id} wouldn't download completely")
+    await covers.get(msg_id, [path], lambda: cover_thumbnail(message.audio))
     better = path if known else await BETTER.of(msg_id, title, artist, message.audio, path)
     if better != path:                 # (the same song in better quality: that file plays)
         try:
@@ -1660,6 +1685,7 @@ async def fetch_next(queue: TrackQueue):
         except OSError:
             pass
         path = better
+        await covers.get(msg_id, [path])
     await track_gain(path)             # its loudness, measured before it plays
     VIBE.start(str(msg_id), path)      # the waveform's data (one heavy job at a time, not both at once)
     _lengths[path] = getattr(message.audio, "duration", 0) or 0

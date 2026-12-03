@@ -802,6 +802,9 @@
       var r = v.el.getBoundingClientRect();
       leaveAll();
       if (!engine.isOn()) return;
+      openCatch(r);
+    }
+    function openCatch(r) {
       msg.hidden = true;
       input.value = "";
       dlg.classList.remove("is-sent");
@@ -810,6 +813,14 @@
       flamingoArt.act(front.querySelector(".fl"), "look");
       setTimeout(function () { try { input.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 380);
     }
+    // The flamingo on the radio's nameplate: tapped, it's caught like any other (a fright first)
+    var logo = $("logo-catch"), logoT = 0;
+    if (logo) logo.addEventListener("click", function () {
+      if (logoT || dlg.open) return;
+      var r = logo.getBoundingClientRect();
+      fx(r.left + r.width * 0.4, r.top - 12, "!", "fx-bang", 900);
+      logoT = setTimeout(function () { logoT = 0; leaveAll(); openCatch(logo.getBoundingClientRect()); }, perf.reducedMotion ? 0 : 560);
+    });
     form.addEventListener("submit", function (e) {
       e.preventDefault();
       var text = input.value.trim();

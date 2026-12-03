@@ -54,6 +54,7 @@
         lastLive = liveNow;
         setName(ui.songName, lastTitle);
         setName(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
+        setSongCover(lastTitle, d.cover && !d.show ? hosts.current() + "/api/track/" + d.id + "/cover" : null);
         updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
