@@ -800,6 +800,7 @@ async def lifespan(app: FastAPI):
     init_db()
     clear_leftovers()                  # nothing is playing yet: every song file is stray
     radio_task = asyncio.create_task(live_radio_loop())
+    library_task = asyncio.create_task(library_loop())     # every song's better copy, found ahead of time
 
     def _died(task):
         if task.cancelled():
@@ -821,6 +822,7 @@ async def lifespan(app: FastAPI):
     audience_task.cancel()
     geo_task.cancel()
     radio_task.cancel()
+    library_task.cancel()
     if current_decoder and current_decoder.returncode is None:
         current_decoder.kill()
     if broadcaster:
@@ -1620,7 +1622,34 @@ async def cover_thumbnail(audio):
     return bytes(got.getbuffer()) if got else None
 
 
-BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m))
+BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m), DB_FILE)
+
+
+async def library_loop():
+    """Finds the better copies of the whole channel in the background (better_copy.py)."""
+    while not _channel["tracks"]:
+        await asyncio.sleep(30)        # (the station is starting)
+    await asyncio.sleep(60)
+
+    async def posts(ids):
+        return await TG_APP.get_messages(CHANNEL_ID, ids)
+    await BETTER.library(lambda: sorted(_channel["tracks"].values(), key=lambda t: -t[0]), posts,
+                         lambda: not COMING or not COMING[0].done())
+
+
+HURRY_BEFORE = 30              # seconds before a song ends: the next one had better be ready now
+REQUEST_WAIT = 0               # seconds the music waits for a song that isn't, with another one ready: never
+_lengths = {}                  # path -> its length in seconds, as Telegram says
+
+
+async def _hurry_near_end(path):
+    """While a song plays: shortly before its end, if the next one is still being readied (a
+    request made late), no more looking for a better copy of it."""
+    length = _lengths.pop(path, 0)
+    if length:
+        await asyncio.sleep(max(0, length - HURRY_BEFORE))
+        if COMING and not COMING[0].done():
+            BETTER.hurry()
 
 
 async def fetch_next(queue: TrackQueue):
@@ -1631,7 +1660,11 @@ async def fetch_next(queue: TrackQueue):
         forget_track(msg_id)
         raise RuntimeError(f"Message {msg_id} has no audio any more")
     want = getattr(message.audio, "file_size", 0) or 0
+    known = await BETTER.known(msg_id, title, message.audio)   # (its better copy, found before: straight away)
     for _attempt in range(3):
+        if known:
+            path, got = known, os.path.getsize(known)
+            break
         path = await TG_APP.download_media(message.audio.file_id, file_name=str(DOWNLOAD_DIR) + "/")
         # a download cut short plays as a song that suddenly stops: check it's all there
         got = os.path.getsize(path) if path and os.path.exists(path) else 0
@@ -1645,7 +1678,7 @@ async def fetch_next(queue: TrackQueue):
     else:
         raise RuntimeError(f"Track {msg_id} wouldn't download completely")
     await covers.get(msg_id, [path], lambda: cover_thumbnail(message.audio))
-    better = await BETTER.of(msg_id, title, artist, message.audio, path)
+    better = path if known else await BETTER.of(msg_id, title, artist, message.audio, path)
     if better != path:                 # (the same song in better quality: that file plays)
         try:
             os.remove(path)
@@ -1655,6 +1688,9 @@ async def fetch_next(queue: TrackQueue):
         await covers.get(msg_id, [path])
     await track_gain(path)             # its loudness, measured before it plays
     VIBE.start(str(msg_id), path)      # the waveform's data (one heavy job at a time, not both at once)
+    _lengths[path] = getattr(message.audio, "duration", 0) or 0
+    while len(_lengths) > 20:
+        _lengths.pop(next(iter(_lengths)))
     return msg_id, title, artist, path
 
 
@@ -2213,13 +2249,19 @@ async def radio_step(bc: Broadcaster, queue: TrackQueue, st):
         await flush_blend(bc)          # (no next song to blend into yet: the last one fades out)
     if not pending.done():
         BETTER.hurry()                 # (it's needed now: the channel's own file)
+    give_up = time.monotonic() + REQUEST_WAIT
     try:
-        await bc.pump_until(pending, stop=lambda: STUDIO.has_due() or LIVE.on_air() is not None)
+        await bc.pump_until(pending, stop=lambda: STUDIO.has_due() or LIVE.on_air() is not None
+                            or (time.monotonic() > give_up and any(map(_ready, COMING))))
     finally:
         BETTER.calm()
     if not pending.done():
-        return
-    COMING.pop(0)
+        if STUDIO.has_due() or LIVE.on_air() is not None:
+            return
+        pending = next((t for t in COMING if _ready(t)), None)   # (rather than silence: the one that is ready)
+        if pending is None:
+            return
+    COMING.remove(pending)
     top_up(queue)                      # the next one starts coming while this one plays
     try:
         msg_id, title, artist, path = pending.result()
@@ -2245,7 +2287,11 @@ async def radio_step(bc: Broadcaster, queue: TrackQueue, st):
     await asyncio.to_thread(log_track_start, msg_id, title, queue.reasons.get(msg_id, "rotation"))
 
     try:
-        outcome = await play_file(bc, path, blend=True)
+        near_end = asyncio.create_task(_hurry_near_end(path))
+        try:
+            outcome = await play_file(bc, path, blend=True)
+        finally:
+            near_end.cancel()
         fut = skip_turn["fut"]
         if fut is not None and not fut.done():
             skip_turn["at"] = time.time() + bc.ahead() if outcome == "skipped" else 0.0
