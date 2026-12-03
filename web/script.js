@@ -3938,6 +3938,26 @@
       return out.map(function (l) { while (c.measureText(l).width > w && l.length > 2) l = l.slice(0, -2) + "…"; return l; });
     }
   }
+  // The song's own cover (the server has it for some songs), once it has come in: the
+  // notification shows it. Without one, or if it won't load, the drawn one as before.
+  var songCover = { title: null, url: null, art: null };
+  function setSongCover(title, url) {
+    if (songCover.title === title && songCover.url === url) return;
+    var mine = { title: title, url: url, art: null }, old = songCover;
+    songCover = mine;
+    if (old.art) setTimeout(function () { URL.revokeObjectURL(old.art); }, 60000);   // (the lock screen may still show it)
+    if (!url || !window.fetch) return;
+    fetch(url).then(function (r) { if (!r.ok) throw new Error("no cover"); return r.blob(); }).then(function (b) {
+      var u = URL.createObjectURL(b), im = new Image();
+      im.onload = function () {
+        if (songCover !== mine) { URL.revokeObjectURL(u); return; }
+        mine.art = u;
+        if (nameOf(ui.songName) === title) { metaWant = null; updateMeta(title, nameOf(ui.artistName)); }
+      };
+      im.onerror = function () { URL.revokeObjectURL(u); };
+      im.src = u;
+    }).catch(function () { /* the drawn one */ });
+  }
   function updateMeta(title, artist, show) {
     if (!("mediaSession" in navigator) || !window.MediaMetadata) return;
     if (show !== undefined) metaShow = !!show;
@@ -3950,7 +3970,7 @@
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
           title: title || "Raadio", artist: artist || "Raadio", album: album,
-          artwork: art ? [{ src: art.big, sizes: "512x512", type: "image/png" }]
+          artwork: songCover.art && songCover.title === title ? [{ src: songCover.art, sizes: "512x512", type: "image/jpeg" }].concat(icons) : art ? [{ src: art.big, sizes: "512x512", type: "image/png" }]
             .concat(art.small ? [{ src: art.small, sizes: "128x128", type: "image/png" }] : []).concat(icons) : icons
         });
       } catch (e) { /* ignore */ }
@@ -4020,6 +4040,7 @@
         lastLive = liveNow;
         setName(ui.songName, lastTitle);
         setName(ui.artistName, d.live && d.live.host ? "Live with " + d.live.host : d.artist || "Live stream");
+        setSongCover(lastTitle, d.cover && !d.show ? hosts.current() + "/api/track/" + d.id + "/cover" : null);
         updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
@@ -8836,6 +8857,9 @@
       var r = v.el.getBoundingClientRect();
       leaveAll();
       if (!engine.isOn()) return;
+      openCatch(r);
+    }
+    function openCatch(r) {
       msg.hidden = true;
       input.value = "";
       dlg.classList.remove("is-sent");
@@ -8844,6 +8868,14 @@
       flamingoArt.act(front.querySelector(".fl"), "look");
       setTimeout(function () { try { input.focus({ preventScroll: true }); } catch (e) { /* ignore */ } }, 380);
     }
+    // The flamingo on the radio's nameplate: tapped, it's caught like any other (a fright first)
+    var logo = $("logo-catch"), logoT = 0;
+    if (logo) logo.addEventListener("click", function () {
+      if (logoT || dlg.open) return;
+      var r = logo.getBoundingClientRect();
+      fx(r.left + r.width * 0.4, r.top - 12, "!", "fx-bang", 900);
+      logoT = setTimeout(function () { logoT = 0; leaveAll(); openCatch(logo.getBoundingClientRect()); }, perf.reducedMotion ? 0 : 560);
+    });
     form.addEventListener("submit", function (e) {
       e.preventDefault();
       var text = input.value.trim();

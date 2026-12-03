@@ -228,3 +228,159 @@ def test_a_copy_with_no_length_saved_is_measured(songs, tmp_path):
     f, a = entry(songs, "short.mp3")
     a.duration = 0
     assert run(App(songs, [(f, a)]), songs, d) is None
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("hiss", ["0.004", "0.01"])
+def test_old_recordings_real_copies_play_and_saved_again_ones_dont(songs, tmp_path, hiss):
+    """A dull recording with tape hiss: nothing at the top of the treble in any copy."""
+    async def both(f):
+        return (await bc.listen(str(tmp_path / f)))[1], await bc.holes(str(tmp_path / f))
+
+    def take(a, b):
+        return bc.more_detail(a[0], b[0]) or (bc.none_less(a[0], b[0]) and bc.fewer_holes(a[1], b[1]))
+    ff("-i", songs / "one.wav", "-f", "lavfi", "-i", f"anoisesrc=c=pink:a={hiss}:r=44100:d=40:seed=3", "-filter_complex",
+       "[0:a]lowpass=f=4500,lowpass=f=5000[m];[1:a]lowpass=f=12000[h];[m][h]amix=inputs=2:normalize=0", "-ac", "2", tmp_path / "old.wav")
+    for k in ("96", "128", "320"):
+        ff("-i", tmp_path / "old.wav", "-b:a", k + "k", tmp_path / f"{k}.mp3")
+        ff("-i", tmp_path / f"{k}.mp3", "-b:a", "320k", tmp_path / f"{k}again.mp3")
+        ff("-i", tmp_path / f"{k}.mp3", tmp_path / f"{k}again.flac")
+    ff("-i", tmp_path / "old.wav", tmp_path / "real.flac")
+
+    async def go():
+        return {f.name: await both(f.name) for f in tmp_path.iterdir()}
+    L = asyncio.run(go())
+    got = {(a, b): take(L[a + ".mp3"], L[b]) for a in ("96", "128", "320") for b in L if not b.startswith(a + ".")}
+    print(got)
+    for k in ("96", "128", "320"):
+        for again in ("mp3", "flac"):
+            assert not got[k, f"{k}again.{again}"], (k, again, L[k + ".mp3"], L[f"{k}again.{again}"])
+    assert got["96", "320.mp3"] and got["96", "real.flac"], (L["96.mp3"], L["320.mp3"])
+    assert not got["128", "96again.mp3"] and not got["320", "128again.flac"]
+
+
+@needs_ffmpeg
+def test_old_recordings_at_another_loudness(songs, tmp_path):
+    async def both(f):
+        return (await bc.listen(str(tmp_path / f)))[1], await bc.holes(str(tmp_path / f))
+
+    def take(a, b):
+        return bc.more_detail(a[0], b[0]) or (bc.none_less(a[0], b[0]) and bc.fewer_holes(a[1], b[1]))
+    ff("-i", songs / "one.wav", "-f", "lavfi", "-i", "anoisesrc=c=pink:a=0.01:r=44100:d=40:seed=3", "-filter_complex",
+       "[0:a]lowpass=f=4500,lowpass=f=5000[m];[1:a]lowpass=f=12000[h];[m][h]amix=inputs=2:normalize=0,volume=0.7", "-ac", "2",
+       tmp_path / "old.wav")
+    ff("-i", tmp_path / "old.wav", "-b:a", "96k", tmp_path / "96.mp3")
+    for name, f in (("louder", "volume=4dB"), ("quieter", "volume=-6dB"), ("squashed", "acompressor=threshold=0.05:ratio=8:makeup=4")):
+        ff("-i", tmp_path / "old.wav", "-af", f, "-b:a", "320k", tmp_path / f"{name}.mp3")
+        ff("-i", tmp_path / "96.mp3", "-af", f, "-b:a", "320k", tmp_path / f"{name}again.mp3")
+
+    async def go():
+        return {f.name: await both(f.name) for f in tmp_path.iterdir()}
+    L = asyncio.run(go())
+    got = {b: take(L["96.mp3"], L[b]) for b in L if b.endswith(".mp3") and b != "96.mp3"}
+    print(got)
+    assert got["louder.mp3"] and got["quieter.mp3"]
+    for k in ("louder", "quieter", "squashed"):
+        assert not got[f"{k}again.mp3"], (k, L["96.mp3"], L[f"{k}again.mp3"])
+
+
+@needs_ffmpeg
+def test_a_better_copy_found_once_is_fetched_straight_away_next_time(songs, tmp_path, capsys):
+    import sqlite3
+    app = App(songs, [entry(songs, "high.mp3")])
+    d = tmp_path / "d"
+    d.mkdir()
+    db = str(tmp_path / "x.db")
+    mine = d / "7-song.mp3"
+    shutil.copy(songs / "low.mp3", mine)
+
+    async def get_messages(chat, i):
+        return NS(id=i, audio=NS(**{**vars(app.files[i][1]), "file_id": i})) if i < len(app.files) else NS(audio=None)
+    app.get_messages = get_messages
+
+    def new():
+        return bc.BetterCopy(app, "https://t.me/+secret", d, lambda m: (m.id, "Song", "Ann"), db)
+    assert asyncio.run(new().known(7, "Song", audio(96))) is None
+    assert asyncio.run(new().of(7, "Song", "Ann", audio(96), str(mine))).endswith("7-better-0.mp3")
+    n = len(app.queries)
+    (d / "7-better-0.mp3").unlink()
+    got = asyncio.run(new().known(7, "Song", audio(96)))          # (a restart later: no search)
+    assert got.endswith("7-better-0.mp3") and len(app.queries) == n
+    assert asyncio.run(new().known(7, "Song", audio(97))) is None       # (another file in the channel now)
+    assert asyncio.run(new().known(8, "Song", audio(96))) is None
+    with sqlite3.connect(db) as c:                                # (numbers only)
+        assert all(isinstance(v, (int, float)) for v in c.execute("SELECT * FROM better_copies").fetchone())
+    Path(got).unlink()
+    good = app.download_media
+
+    async def broken(file_id, file_name):
+        Path(file_name).write_bytes(b"half")
+        raise OSError("line down")
+    app.download_media = broken
+    assert asyncio.run(new().known(7, "Song", audio(96))) is None and [p.name for p in d.iterdir()] == ["7-song.mp3"]
+    app.download_media = good
+    app.files.clear()                                             # (deleted from the chat: forgotten)
+    assert asyncio.run(new().known(7, "Song", audio(96))) is None
+    with sqlite3.connect(db) as c:
+        assert c.execute("SELECT count(*) FROM better_copies").fetchone()[0] == 0
+    assert "secret" not in capsys.readouterr().out
+
+
+@needs_ffmpeg
+def test_the_library_looks_for_every_song_once_and_for_new_ones(songs, tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(bc, "LIBRARY_PAUSE", 0)
+    monkeypatch.setattr(bc, "LIBRARY_EVERY", 0.1)
+    d, db = tmp_path / "d", str(tmp_path / "x.db")
+    d.mkdir()
+    a96 = NS(**{**vars(audio(96)), "file_id": "own"})
+    a96.file_size = (songs / "low.mp3").stat().st_size
+    app = App(songs, [entry(songs, "high.mp3")])
+    get, fetched = app.download_media, []
+
+    async def download(file_id, file_name):
+        fetched.append(file_id)
+        if file_id == "own":
+            shutil.copy(songs / "low.mp3", file_name)
+            return file_name
+        return await get(file_id, file_name)
+    app.download_media = download
+    channel = [(1, "Song", "Ann"), (2, "Not There", "Bob")]
+
+    async def posts(ids):
+        return [NS(id=i, audio=a96) for i in ids]
+
+    def new():
+        return bc.BetterCopy(app, "https://t.me/+secret", d, lambda m: (m.id, "Song", "Ann"), db)
+
+    async def go():
+        b = new()
+        t = asyncio.create_task(b.library(lambda: list(channel), posts))
+
+        async def until(i):
+            for _ in range(600):
+                if b.settled(i, a96.file_size):
+                    return True
+                await asyncio.sleep(0.05)
+        assert await until(1) and await until(2)
+        assert fetched.count("own") == 1              # (only fetched when there's something to compare)
+        channel.append((3, "Song", "Ann"))            # (newly posted)
+        assert await until(3)
+        n = len(app.queries)
+        await asyncio.sleep(0.4)
+        assert len(app.queries) == n                  # (nothing twice)
+        t.cancel()
+        # a song with none isn't searched for again when it plays
+        assert await new().of(2, "Not There", "Bob", a96, "mine") == "mine" and len(app.queries) == n
+        # the music first: nothing while it's busy
+        b = new()
+        channel.append((4, "Song", "Ann"))
+        t = asyncio.create_task(b.library(lambda: list(channel), posts, lambda: True))
+        await asyncio.sleep(0.4)
+        assert not b.settled(4, a96.file_size)
+        t.cancel()
+    asyncio.run(go())
+    with sqlite3.connect(db) as c:
+        assert [r[0] for r in c.execute("SELECT msg_id FROM better_copies ORDER BY 1")] == [1, 3]
+        assert "secret" not in str(c.execute("SELECT * FROM better_checked").fetchall())
+    assert not list(d.iterdir())                      # (no files kept)
