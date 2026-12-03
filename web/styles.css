@@ -1559,7 +1559,10 @@ body.dark-mode .controls .neu-btn--hero::after { opacity: 0.75; }
 
 /* ---------- Header: one rusted bronze nameplate (logo + name engraved) ---------- */
 .face--front .brand { gap: 12px; }
-.nameplate { flex: 1 1 auto; min-width: 0; max-width: 300px; filter: drop-shadow(3px 6px 8px var(--drop-wide)) drop-shadow(1px 1px 2px var(--drop-near)); }
+/* the plate's flamingo, as a button: tapped, it's caught like any flamingo */
+.np-catch { position: absolute; left: 3%; top: 6%; width: 25%; height: 88%; padding: 0; border: 0; background: none; border-radius: 16px; cursor: pointer; z-index: 1; touch-action: manipulation; }
+.np-catch:focus-visible { outline: 2px solid var(--gold-deep); outline-offset: -2px; }
+.nameplate { position: relative; flex: 1 1 auto; min-width: 0; max-width: 300px; filter: drop-shadow(3px 6px 8px var(--drop-wide)) drop-shadow(1px 1px 2px var(--drop-near)); }
 .np { display: block; width: 100%; height: auto; }
 body.lite .nameplate { filter: none; }
 /* the shared light: the plate spans about 6-80% of the card */
