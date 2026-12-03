@@ -306,3 +306,63 @@ def test_a_better_copy_found_once_is_fetched_straight_away_next_time(songs, tmp_
     with sqlite3.connect(db) as c:
         assert c.execute("SELECT count(*) FROM better_copies").fetchone()[0] == 0
     assert "secret" not in capsys.readouterr().out
+
+
+@needs_ffmpeg
+def test_the_library_looks_for_every_song_once_and_for_new_ones(songs, tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(bc, "LIBRARY_PAUSE", 0)
+    monkeypatch.setattr(bc, "LIBRARY_EVERY", 0.1)
+    d, db = tmp_path / "d", str(tmp_path / "x.db")
+    d.mkdir()
+    a96 = NS(**{**vars(audio(96)), "file_id": "own"})
+    a96.file_size = (songs / "low.mp3").stat().st_size
+    app = App(songs, [entry(songs, "high.mp3")])
+    get, fetched = app.download_media, []
+
+    async def download(file_id, file_name):
+        fetched.append(file_id)
+        if file_id == "own":
+            shutil.copy(songs / "low.mp3", file_name)
+            return file_name
+        return await get(file_id, file_name)
+    app.download_media = download
+    channel = [(1, "Song", "Ann"), (2, "Not There", "Bob")]
+
+    async def posts(ids):
+        return [NS(id=i, audio=a96) for i in ids]
+
+    def new():
+        return bc.BetterCopy(app, "https://t.me/+secret", d, lambda m: (m.id, "Song", "Ann"), db)
+
+    async def go():
+        b = new()
+        t = asyncio.create_task(b.library(lambda: list(channel), posts))
+
+        async def until(i):
+            for _ in range(600):
+                if b.settled(i, a96.file_size):
+                    return True
+                await asyncio.sleep(0.05)
+        assert await until(1) and await until(2)
+        assert fetched.count("own") == 1              # (only fetched when there's something to compare)
+        channel.append((3, "Song", "Ann"))            # (newly posted)
+        assert await until(3)
+        n = len(app.queries)
+        await asyncio.sleep(0.4)
+        assert len(app.queries) == n                  # (nothing twice)
+        t.cancel()
+        # a song with none isn't searched for again when it plays
+        assert await new().of(2, "Not There", "Bob", a96, "mine") == "mine" and len(app.queries) == n
+        # the music first: nothing while it's busy
+        b = new()
+        channel.append((4, "Song", "Ann"))
+        t = asyncio.create_task(b.library(lambda: list(channel), posts, lambda: True))
+        await asyncio.sleep(0.4)
+        assert not b.settled(4, a96.file_size)
+        t.cancel()
+    asyncio.run(go())
+    with sqlite3.connect(db) as c:
+        assert [r[0] for r in c.execute("SELECT msg_id FROM better_copies ORDER BY 1")] == [1, 3]
+        assert "secret" not in str(c.execute("SELECT * FROM better_checked").fetchall())
+    assert not list(d.iterdir())                      # (no files kept)

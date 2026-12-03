@@ -800,6 +800,7 @@ async def lifespan(app: FastAPI):
     init_db()
     clear_leftovers()                  # nothing is playing yet: every song file is stray
     radio_task = asyncio.create_task(live_radio_loop())
+    library_task = asyncio.create_task(library_loop())     # every song's better copy, found ahead of time
 
     def _died(task):
         if task.cancelled():
@@ -821,6 +822,7 @@ async def lifespan(app: FastAPI):
     audience_task.cancel()
     geo_task.cancel()
     radio_task.cancel()
+    library_task.cancel()
     if current_decoder and current_decoder.returncode is None:
         current_decoder.kill()
     if broadcaster:
@@ -1597,6 +1599,18 @@ async def track_gain(path: str) -> float:
 
 from better_copy import BetterCopy            # noqa: E402
 BETTER = BetterCopy(TG_APP, BETTER_COPY_CHAT, DOWNLOAD_DIR, lambda m: _track_of(m), DB_FILE)
+
+
+async def library_loop():
+    """Finds the better copies of the whole channel in the background (better_copy.py)."""
+    while not _channel["tracks"]:
+        await asyncio.sleep(30)        # (the station is starting)
+    await asyncio.sleep(60)
+
+    async def posts(ids):
+        return await TG_APP.get_messages(CHANNEL_ID, ids)
+    await BETTER.library(lambda: sorted(_channel["tracks"].values(), key=lambda t: -t[0]), posts,
+                         lambda: not COMING or not COMING[0].done())
 
 
 HURRY_BEFORE = 30              # seconds before a song ends: the next one had better be ready now

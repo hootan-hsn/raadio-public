@@ -20,6 +20,7 @@ straight away.
 """
 import array
 import asyncio
+import hashlib
 import math
 import os
 import re
@@ -35,6 +36,10 @@ utils.MIN_CHANNEL_ID = min(utils.MIN_CHANNEL_ID, -1007852516352)
 TAKES_AT_MOST = 150                   # seconds for all of it (search, download, comparing): a small server needs
                                       # time, and it's cut short when the song is needed (hurry)
 KNOWN_AT_MOST = 60                    # seconds to fetch one found before
+CHECK_AGAIN = 30 * 86400              # a song with no better copy is looked for again after this long
+LIBRARY_PAUSE = 8                     # seconds between songs of the whole-channel search (gentle on Telegram
+LIBRARY_AT_MOST = 600                 # and the server), and for one song of it at most
+LIBRARY_EVERY = 300                   # seconds between looks for newly posted songs
 BIGGEST = 60_000_000                  # bytes
 LENGTH_WITHIN = 3                     # seconds
 BETTER_BY = 1.2
@@ -225,6 +230,8 @@ class BetterCopy:
         """The file to play: a better copy's if there is one, else `path`."""
         if not self.chat or self.waiting:
             return path
+        if await asyncio.to_thread(self._none_lately, msg_id, getattr(audio, "file_size", 0) or 0):
+            return path                # (looked for already)
         task = asyncio.create_task(self._look(msg_id, title, artist, audio, path))
         self.tasks.add(task)
         try:
@@ -251,10 +258,75 @@ class BetterCopy:
             with sqlite3.connect(self.db, timeout=10) as c:
                 c.execute("CREATE TABLE IF NOT EXISTS better_copies (msg_id INTEGER, size INTEGER, chat INTEGER, "
                           "copy_id INTEGER, copy_size INTEGER, found_at REAL, PRIMARY KEY (msg_id, size))")
+                c.execute("CREATE TABLE IF NOT EXISTS better_checked (msg_id INTEGER, size INTEGER, chat TEXT, at REAL, "
+                          "PRIMARY KEY (msg_id, size))")
                 return c.execute(sql, args).fetchone()
         except sqlite3.Error as e:
             print(f"Better copy: {e}")
             return None
+
+    def _chat_key(self):
+        return hashlib.sha256(self.chat.encode()).hexdigest()[:12]      # (another chat: everything is looked for again)
+
+    def _none_lately(self, msg_id, size):
+        return bool(self._sql("SELECT 1 FROM better_checked WHERE msg_id = ? AND size = ? AND chat = ? AND at > ?",
+                              msg_id, size, self._chat_key(), time.time() - CHECK_AGAIN))
+
+    def settled(self, msg_id, size):
+        """Whether this song has been looked for already: a copy is known, or there's none."""
+        return bool(self._sql("SELECT 1 FROM better_copies WHERE msg_id = ? AND size = ?", msg_id, size)) or self._none_lately(msg_id, size)
+
+    async def library(self, tracks, messages, busy=lambda: False):
+        """Looks for every song of the channel (newest first), then for each newly posted one.
+        tracks(): [(msg_id, title, artist)]; messages(ids): their posts. Only while nothing else
+        needs Telegram or the CPU: the music comes first."""
+        if not self.chat or not self.db:
+            return
+        tried, better, looked = {}, 0, 0
+        while True:
+            try:
+                todo = [t for t in tracks() if time.time() - tried.get(t[0], 0) > 86400]
+                for i in range(0, len(todo), 100):
+                    part = todo[i:i + 100]
+                    posts = {m.id: m for m in await messages([t[0] for t in part]) if getattr(m, "audio", None)}
+                    for msg_id, title, artist in part:
+                        m = posts.get(msg_id)
+                        tried[msg_id] = time.time()
+                        if m is None or await asyncio.to_thread(self.settled, msg_id, m.audio.file_size or 0):
+                            continue
+                        while self.waiting or self.tasks or busy():
+                            await asyncio.sleep(2)
+                        better += await self._shelve(msg_id, title, artist, m.audio)
+                        looked += 1
+                        if looked % 50 == 0:
+                            print(f"Better copy library: {looked} songs looked for, {better} better copies found")
+                        await asyncio.sleep(LIBRARY_PAUSE)
+                if looked and todo:
+                    print(f"Better copy library: up to date ({looked} looked for, {better} found since the start)")
+            except Exception as e:
+                print(f"Better copy library: {type(e).__name__}; going on in a while")
+                await asyncio.sleep(max(60, getattr(e, "value", 0) if isinstance(getattr(e, "value", 0), int) else 0))
+            await asyncio.sleep(LIBRARY_EVERY)
+
+    async def _shelve(self, msg_id, title, artist, audio):
+        """One song for the library: whether a better copy was found (its place is kept, no file)."""
+        mine = os.path.join(str(self.folder), f"lib-{msg_id}.audio")
+        got = None
+
+        async def own():
+            return await self.app.download_media(audio.file_id, file_name=mine)
+        try:
+            async with asyncio.timeout(LIBRARY_AT_MOST):
+                got = await self._look(msg_id, title, artist, audio, own, "lib-")
+        except Exception as e:
+            print(f"Better copy library: {title}: {type(e).__name__}")
+            wait = getattr(e, "value", 0)          # (Telegram asking for a pause)
+            if isinstance(wait, int) and wait:
+                await asyncio.sleep(wait)
+        finally:
+            self._drop(mine)
+            self._drop(got)
+        return bool(got)
 
     async def known(self, msg_id, title, audio):
         """The better copy found before, downloaded, or None (then: the channel's file, and of)."""
@@ -287,9 +359,9 @@ class BetterCopy:
             self._drop(want)
         return None
 
-    def _path(self, msg_id, m):
+    def _path(self, msg_id, m, prefix=""):
         ext = os.path.splitext(os.path.basename(m.audio.file_name or ""))[1] or ".audio"
-        return os.path.join(str(self.folder), f"{msg_id}-better-{m.id}{ext}")
+        return os.path.join(str(self.folder), f"{prefix}{msg_id}-better-{m.id}{ext}")
 
     @staticmethod
     def _drop(path):
@@ -332,7 +404,8 @@ class BetterCopy:
                     return why
         return f"not in the chat ({len(seen)} others found by its name)" if seen else "not in the chat"
 
-    async def _look(self, msg_id, title, artist, audio, path):
+    async def _look(self, msg_id, title, artist, audio, path, prefix=""):
+        """path: the channel's file, or a function that fetches it (only if there's one to compare)."""
         chat = await self._open()
         if chat is None:
             return None
@@ -354,14 +427,19 @@ class BetterCopy:
         if not found:
             print(f"Better copy: {title}: kept the channel's: {self._reason(seen)}")
         # (the best two: the first may turn out to be another recording, or blown up)
-        ours = None
+        ours, whole = None, True
         for m in sorted(found.values(), key=lambda m: -rate(m.audio))[:2]:
-            want, kept = self._path(msg_id, m), False
+            want, kept = self._path(msg_id, m, prefix), False
             try:
                 got = await self.app.download_media(m.audio.file_id, file_name=want)
                 if not got or os.path.getsize(got) < (m.audio.file_size or 0):
                     print(f"Better copy: {title}: didn't download whole")
+                    whole = False
                     continue
+                if callable(path):
+                    path = await path()
+                    if not path or os.path.getsize(path) < (audio.file_size or 0):
+                        return None
                 ours = ours or await listen(path)
                 theirs = await listen(got)
                 if not await asyncio.to_thread(same_recording, ours[0], theirs[0]):
@@ -379,4 +457,7 @@ class BetterCopy:
             finally:
                 if not kept:
                     self._drop(want)
+        if whole:
+            await asyncio.to_thread(self._sql, "INSERT OR REPLACE INTO better_checked VALUES (?, ?, ?, ?)",
+                                    msg_id, getattr(audio, "file_size", 0) or 0, self._chat_key(), time.time())
         return None
