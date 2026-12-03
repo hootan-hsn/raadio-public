@@ -136,7 +136,7 @@ start of longer ones); studio users can edit, remove or add notes and words.
 With `BETTER_COPY_CHAT` in `.env` (an invite link, @name or id of a chat the station's Telegram
 account is in), each song picked from the channel is looked for there. A copy plays instead only
 if its name, length and recording are the same and its quality is clearly better; a bigger file
-with less treble isn't. The song's id, name, likes and tier stay the channel's. If nothing is
+with no more treble detail (a small one saved again) isn't. The song's id, name, likes and tier stay the channel's. If nothing is
 found, or it isn't ready when the song is needed, the channel's file plays
 (`controller/better_copy.py`). The log says which songs were swapped ("Better copy: ...").
 

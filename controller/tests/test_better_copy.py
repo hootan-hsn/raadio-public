@@ -69,6 +69,9 @@ def songs(tmp_path_factory):
     ff("-i", d / "one.wav", "-af", "adelay=1500:all=1,volume=0.6", d / "later.flac")
     ff("-i", d / "one.wav", "-af", "asetrate=43000,aresample=44100", "-t", "40", d / "slowed.wav")
     ff("-i", d / "one.wav", "-af", "lowpass=f=9000,lowpass=f=9000,lowpass=f=9000", "-b:a", "320k", d / "blown.mp3")
+    ff("-i", d / "low.mp3", "-b:a", "320k", d / "again.mp3")
+    ff("-i", d / "low.mp3", d / "again.flac")
+    ff("-i", d / "one.wav", "-b:a", "192k", d / "mid.mp3")
     return d
 
 
@@ -127,9 +130,9 @@ def entry(songs, f, kbps=320, ext="mp3", **k):
 
 
 @needs_ffmpeg
-@pytest.mark.parametrize("f,ok", [("high.mp3", True), ("two.wav", False), ("slowed.wav", False), ("blown.mp3", False)])
+@pytest.mark.parametrize("f,ok", [("high.mp3", True), ("two.wav", False), ("slowed.wav", False), ("blown.mp3", False), ("again.mp3", False), ("again.flac", False), ("mid.mp3", True), ("later.flac", True)])
 def test_only_a_better_copy_of_the_same_recording_plays(songs, tmp_path, f, ok):
-    got = run(App(songs, [entry(songs, f, ext=f[-3:])]), songs, tmp_path)
+    got = run(App(songs, [entry(songs, f, ext=f.rsplit(".")[-1])]), songs, tmp_path)
     assert (got is not None) == ok
 
 
@@ -172,3 +175,24 @@ def test_errors_and_slow_chats_leave_the_channels_file(tmp_path, monkeypatch):
     assert run(App(s, [("low.mp3", audio(320))], slow=30), s, d,
                before=lambda b: asyncio.get_running_loop().call_later(0.2, b.hurry)) is None
     assert time.time() - t0 < 12
+
+
+@needs_ffmpeg
+def test_each_step_up_in_quality_shows_and_saving_again_never_does(songs, tmp_path):
+    steps = []
+    for k in ("96", "128", "192", "320"):
+        ff("-i", songs / "one.wav", "-b:a", k + "k", tmp_path / f"{k}.mp3")
+        ff("-i", tmp_path / f"{k}.mp3", "-b:a", "320k", tmp_path / f"{k}again.mp3")
+        ff("-i", tmp_path / f"{k}.mp3", tmp_path / f"{k}again.flac")
+
+    async def go():
+        for k in ("96", "128", "192", "320"):
+            steps.append(await bc.listen(str(tmp_path / f"{k}.mp3")))
+        steps.append(await bc.listen(str(songs / "one.wav")))
+        for i, k in enumerate(("96", "128", "192", "320")):
+            for again in ("mp3", "flac"):
+                x = await bc.listen(str(tmp_path / f"{k}again.{again}"))
+                assert not bc.more_detail(steps[i][1], x[1]), (k, again, steps[i][1], x[1])
+    asyncio.run(go())
+    for a, b in zip(steps, steps[1:]):
+        assert bc.more_detail(a[1], b[1]), (a[1], b[1])
