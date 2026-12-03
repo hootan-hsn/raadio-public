@@ -1,6 +1,6 @@
 /* Raadio service worker: makes the app installable and opens offline.
    It never touches the live stream, the skip API or the studio API. */
-const VERSION = "raadio-public-v4";
+const VERSION = "raadio-public-v5";
 const SHELL = [
   "./",
   "./index.html",
@@ -8,6 +8,7 @@ const SHELL = [
   "./icons/flamingo.svg",
   "./icons/flamingo-192.png"
 ];
+const HOME = ["./", "./index.html"].map((p) => new URL(p, self.location.href).pathname);
 // The 512 px icons aren't kept here: they're only needed when someone installs the app,
 // and the phone fetches them itself then (saves ~150 KB on every first visit).
 const NEVER = /\/(radio(-lite)?\.(mp3|opus)|skip|now-playing)(\?|$)|\/api\//;
@@ -40,7 +41,9 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       Promise.race([fetch(req), timeout(3000)])
         .then((res) => {
-          if (res.ok) {
+          // (only the radio's own page: the guide's pages, /guide/ and /fa/guide/, were kept as it
+          // too, and the radio then opened as the guide offline or on a slow line)
+          if (res.ok && HOME.includes(url.pathname)) {
             const copy = res.clone();
             caches.open(VERSION).then((c) => c.put("./index.html", copy));
           }
