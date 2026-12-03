@@ -37,7 +37,7 @@ utils.MIN_CHANNEL_ID = min(utils.MIN_CHANNEL_ID, -1007852516352)
 TAKES_AT_MOST = 150                   # seconds for all of it (search, download, comparing): a small server needs
                                       # time, and it's cut short when the song is needed (hurry)
 KNOWN_AT_MOST = 60                    # seconds to fetch one found before
-CHECK_AGAIN = 30 * 86400              # a song with no better copy is looked for again after this long
+CHECK_AGAIN = 365 * 86400             # every song is looked for again each year, copy found or not
 LIBRARY_PAUSE = 8                     # seconds between songs of the whole-channel search (gentle on Telegram
 LIBRARY_AT_MOST = 600                 # and the server), and for one song of it at most
 LIBRARY_EVERY = 300                   # seconds between looks for newly posted songs
@@ -299,8 +299,9 @@ class BetterCopy:
                               msg_id, size, self._chat_key(), time.time() - CHECK_AGAIN))
 
     def settled(self, msg_id, size):
-        """Whether this song has been looked for already: a copy is known, or there's none."""
-        return bool(self._sql("SELECT 1 FROM better_copies WHERE msg_id = ? AND size = ?", msg_id, size)) or self._none_lately(msg_id, size)
+        """Whether this song has been looked for already: a copy is known, or there's none (within a year)."""
+        return bool(self._sql(
+            "SELECT 1 FROM better_copies WHERE msg_id = ? AND size = ? AND found_at > ?", msg_id, size, time.time() - CHECK_AGAIN)) or self._none_lately(msg_id, size)
 
     async def library(self, tracks, messages, busy=lambda: False):
         """Looks for every song of the channel (newest first), then for each newly posted one.

@@ -370,6 +370,20 @@ def test_the_library_looks_for_every_song_once_and_for_new_ones(songs, tmp_path,
         await asyncio.sleep(0.4)
         assert len(app.queries) == n                  # (nothing twice)
         t.cancel()
+        # a year later: everything again, the copies found too; until then they go on playing
+        with sqlite3.connect(db) as c:
+            c.execute("UPDATE better_copies SET found_at = found_at - 366 * 86400")
+            c.execute("UPDATE better_checked SET at = at - 366 * 86400")
+        assert not b.settled(1, a96.file_size) and not b.settled(2, a96.file_size)
+        assert b._sql("SELECT 1 FROM better_copies WHERE msg_id = 1")
+        t = asyncio.create_task(new().library(lambda: list(channel), posts))
+        assert await until(1) and await until(2) and await until(3)
+        t.cancel()
+        n = len(app.queries)
+        with sqlite3.connect(db) as c:                # (364 days on: not yet)
+            c.execute("UPDATE better_copies SET found_at = found_at - 364 * 86400")
+            c.execute("UPDATE better_checked SET at = at - 364 * 86400")
+        assert b.settled(1, a96.file_size) and b.settled(2, a96.file_size)
         # a song with none isn't searched for again when it plays
         assert await new().of(2, "Not There", "Bob", a96, "mine") == "mine" and len(app.queries) == n
         # the music first: nothing while it's busy
