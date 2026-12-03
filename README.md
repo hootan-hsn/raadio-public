@@ -137,7 +137,8 @@ With `BETTER_COPY_CHAT` in `.env` (an invite link, @name or id of a chat the sta
 account is in), each song picked from the channel is looked for there. A copy plays instead only
 if its name, length and recording are the same and its quality is clearly better; a bigger file
 with no more treble detail (a small one saved again) isn't. The song's id, name, likes and tier stay the channel's. If nothing is
-found, or it isn't ready when the song is needed, the channel's file plays
+found, or it isn't ready when the song is needed, the channel's file plays. Where a copy was found
+is remembered (numbers only), so next time it's fetched straight away
 (`controller/better_copy.py`). The log says which songs were swapped ("Better copy: ...").
 
 ## AWS
