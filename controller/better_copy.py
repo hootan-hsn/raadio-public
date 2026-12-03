@@ -9,7 +9,8 @@ A copy has to pass all of these:
   2. the same length, within 3 s
   3. clearly more data: a fifth more bitrate (counting what each format does with it)
   4. the same recording: the loudness of both files rises and falls together
-  5. no less treble than the channel's file (a small file blown up to 320k isn't better)
+  5. real detail the channel's file lost: more at the very top of the treble, and no less of
+     it lower down (a small file saved again as 320k is bigger but has nothing more up there)
 
 Whatever goes wrong, or takes too long, the channel's own file plays. Files are only kept as
 long as the channel's are: they're deleted after they play.
@@ -31,6 +32,10 @@ TAKES_AT_MOST = 60                    # seconds for all of it (search, download,
 BIGGEST = 60_000_000                  # bytes
 LENGTH_WITHIN = 3                     # seconds
 BETTER_BY = 1.2
+BANDS = (8000, 12000, 16000, 18000, 19300, 20300)   # Hz: from 16000 up, how far each MP3 rate (and lossless) reaches
+TOP = 2                                # the first of those
+MORE_DB = 3.0                          # that much more above one of them is real
+NOTHING = -85.0                        # dB below the whole: as good as silence
 RETRY_CHAT = 3600                     # seconds before a chat that couldn't be opened is tried again
 
 _LETTERS = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه",
@@ -92,19 +97,28 @@ def _steps(pcm, rate_hz=4000, per_s=20):
 
 
 async def listen(path):
-    """(loudness steps, treble in dB below the whole) of a file. One low-priority pass."""
+    """(loudness steps, dB below the whole above each of BANDS) of a file. One low-priority pass."""
+    n = len(BANDS)
+    stat = "astats=measure_overall=RMS_level:measure_perchannel=none"
+    # (firequalizer: a steep cut, so what's just under a band doesn't count as in it)
+    graph = (f"[0:a]aformat=channel_layouts=mono:sample_rates=44100,asplit={n + 2}[a][w]" + "".join(f"[b{k}]" for k in range(n))
+             + f";[a]aresample=4000[e];[w]{stat}[o0]"
+             + "".join(f";[b{k}]firequalizer=gain='if(gte(f,{hz}),0,-INF)',{stat}[o{k + 1}]" for k, hz in enumerate(BANDS)))
     out, err = await _run((
         "nice", "-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-threads", "1", "-t", "600", "-i", path,
-        "-vn", "-filter_complex",
-        "[0:a]aformat=channel_layouts=mono,asplit=3[a][b][c];[a]aresample=4000[e];"
-        "[b]astats=measure_overall=RMS_level:measure_perchannel=none[f];"
-        "[c]aresample=44100,highpass=f=16000,highpass=f=16000,astats=measure_overall=RMS_level:measure_perchannel=none[g]",
-        "-map", "[e]", "-f", "s16le", "pipe:1", "-map", "[f]", "-f", "null", "-", "-map", "[g]", "-f", "null", "-"))
-    found = sorted((int(n), -120.0 if v == "-inf" else float(v)) for n, v in
+        "-vn", "-filter_complex", graph, "-map", "[e]", "-f", "s16le", "pipe:1",
+        *[x for k in range(n + 1) for x in ("-map", f"[o{k}]", "-f", "null", "-")]))
+    found = sorted((int(k), -120.0 if v == "-inf" else float(v)) for k, v in
                    re.findall(r"Parsed_astats_(\d+) @ [^\]]*\] RMS level dB: (-?[0-9.]+|-inf)", err.decode("utf-8", "replace")))
-    if len(found) != 2 or not out:
+    if len(found) != n + 1 or not out:
         raise RuntimeError(f"couldn't read {os.path.basename(path)}")
-    return await asyncio.to_thread(_steps, out), max(-90.0, found[1][1] - found[0][1])
+    return await asyncio.to_thread(_steps, out), tuple(max(NOTHING, v - found[0][1]) for _k, v in found[1:])
+
+
+def more_detail(ours, theirs):
+    """Whether a file holds real treble ours doesn't, and lacks none that ours has."""
+    return (all(t >= o - 1.0 for o, t in zip(ours, theirs, strict=True))
+            and any(t >= o + MORE_DB for o, t in zip(ours[TOP:], theirs[TOP:], strict=True)))
 
 
 def _alike(a, b):
@@ -222,8 +236,8 @@ class BetterCopy:
                 if not await asyncio.to_thread(same_recording, ours[0], theirs[0]):
                     print(f"Better copy: {title}: same name, another recording")
                     continue
-                if theirs[1] < ours[1] - 1.0:
-                    print(f"Better copy: {title}: bigger, but with less treble")
+                if not more_detail(ours[1], theirs[1]):
+                    print(f"Better copy: {title}: bigger, but no more detail in it")
                     continue
                 kept = True
                 print(f"Better copy: {title}: {have:.0f} -> {rate(m.audio):.0f} kbit/s")
