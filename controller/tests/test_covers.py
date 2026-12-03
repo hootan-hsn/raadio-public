@@ -55,3 +55,16 @@ def test_only_the_last_few_are_kept():
     for i in range(40):
         covers.remember(i, b"x")
     assert list(covers.COVERS) == list(range(40 - covers.KEEP, 40))
+
+
+def test_the_cover_is_served_and_a_missing_one_is_404():
+    import os
+    for k, v in (("TG_API_ID", "1"), ("TG_API_HASH", "x"), ("TG_CHANNEL_ID", "1"), ("ICECAST_SOURCE_PASSWORD", "x")):
+        os.environ.setdefault(k, v)
+    import radio_controller as rc
+    covers.COVERS.clear()
+    covers.remember(5, b"\xff\xd8x")
+    r = asyncio.run(rc.track_cover(5))
+    assert r.body == b"\xff\xd8x" and r.media_type == "image/jpeg"
+    with pytest.raises(rc.HTTPException):
+        asyncio.run(rc.track_cover(6))
