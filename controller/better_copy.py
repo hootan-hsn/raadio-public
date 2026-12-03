@@ -204,24 +204,49 @@ class BetterCopy:
                   else "Better copy: the station's Telegram account isn't in that chat; join it from the account")
         return self.id
 
+    @staticmethod
+    def _why_not(song, length, have, theirs, audio):
+        """Why a copy isn't worth downloading (None: it is)."""
+        if not same_name(song, (theirs[1], theirs[2])):
+            return "another name"
+        if not length or abs((audio.duration or 0) - length) > LENGTH_WITHIN:
+            return f"another length ({audio.duration or 0} s, not {length} s)"
+        if not 0 < (audio.file_size or 0) <= BIGGEST:
+            return "too big"
+        if rate(audio) < have * BETTER_BY:
+            return f"not better ({have:.0f} and {rate(audio):.0f} kbit/s)"
+        return None
+
+    @staticmethod
+    def _reason(seen):
+        """Of all the copies looked at, the one that came closest."""
+        for start in ("not better", "too big", "another length"):
+            for why in seen.values():
+                if why.startswith(start):
+                    return why
+        return f"not in the chat ({len(seen)} others found by its name)" if seen else "not in the chat"
+
     async def _look(self, msg_id, title, artist, audio, path):
         chat = await self._open()
         if chat is None:
             return None
         have, length = rate(audio), getattr(audio, "duration", 0) or 0
-        found = {}
+        found, seen = {}, {}
         tw, aw = words(title), words(artist)
         for q in dict.fromkeys((" ".join(aw[:4] + tw), " ".join(tw))):
             if not q:
                 continue
             async for m in self.app.search_messages(chat, query=q, filter=enums.MessagesFilter.AUDIO, limit=50):
                 t = self.track_of(m)
-                if t and same_name((title, artist), (t[1], t[2])) and length \
-                        and abs((m.audio.duration or 0) - length) <= LENGTH_WITHIN \
-                        and 0 < (m.audio.file_size or 0) <= BIGGEST and rate(m.audio) >= have * BETTER_BY:
+                if not t or not m.audio:
+                    continue
+                seen[m.id] = why = self._why_not((title, artist), length, have, t, m.audio)
+                if why is None:
                     found[m.id] = m
             if found:
                 break
+        if not found:
+            print(f"Better copy: {title}: kept the channel's: {self._reason(seen)}")
         # (the best two: the first may turn out to be another recording, or blown up)
         ours = None
         for m in sorted(found.values(), key=lambda m: -rate(m.audio))[:2]:
@@ -230,6 +255,7 @@ class BetterCopy:
             try:
                 got = await self.app.download_media(m.audio.file_id, file_name=want)
                 if not got or os.path.getsize(got) < (m.audio.file_size or 0):
+                    print(f"Better copy: {title}: didn't download whole")
                     continue
                 ours = ours or await listen(path)
                 theirs = await listen(got)

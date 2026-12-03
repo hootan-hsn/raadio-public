@@ -196,3 +196,17 @@ def test_each_step_up_in_quality_shows_and_saving_again_never_does(songs, tmp_pa
     asyncio.run(go())
     for a, b in zip(steps, steps[1:]):
         assert bc.more_detail(a[1], b[1]), (a[1], b[1])
+
+
+def test_the_log_says_why_a_song_kept_the_channels_file(tmp_path, capsys):
+    (tmp_path / "s").mkdir()
+    (tmp_path / "d").mkdir()
+    (tmp_path / "s" / "low.mp3").write_bytes(b"x")
+
+    def said(files, name=("Song", "Ann")):
+        assert run(App(tmp_path / "s", [("no.mp3", a) for a in files]), tmp_path / "s", tmp_path / "d", have=audio(96), name=name) is None
+        return capsys.readouterr().out
+    assert "kept the channel's: not in the chat\n" in said([])
+    assert "not in the chat (1 others" in said([audio(320)], name=("Other", "Bob"))
+    assert "another length (50 s, not 40 s)" in said([audio(320, 50)])
+    assert "not better (96 and 100 kbit/s)" in said([audio(320, 50), audio(100)])
