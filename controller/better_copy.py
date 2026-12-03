@@ -151,10 +151,15 @@ async def holes(path):
 
 def fewer_holes(ours, theirs):
     """Whether a file fills holes ours has, and has none that ours hasn't."""
-    if abs(ours[0] - theirs[0]) > 2.0:             # (not the same loudness: they can't be compared)
+    if abs(ours[0] - theirs[0]) > 12.0:
         return False
-    d = [(t - theirs[0]) - (o - ours[0]) for o, t in zip(ours[1], theirs[1], strict=True)]
-    return min(d) >= -1.5 and max(d) >= MORE_DB + 1
+    # compared as if equally loud: each level below its own whole, and nothing fainter than the
+    # floor is in the quieter of the two
+    floor = HOLE_FLOOR - min(ours[0], theirs[0])
+    d = [max(floor, t - theirs[0]) - max(floor, o - ours[0]) for o, t in zip(ours[1], theirs[1], strict=True)]
+    # (a small MP3 keeps the lowest band: that one changing means another sound, squashed or
+    # brightened, not more detail)
+    return max(abs(d[0]), abs(d[1])) <= 1.5 and min(d) >= -1.5 and max(d) >= MORE_DB + 1
 
 
 def none_less(ours, theirs):

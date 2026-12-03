@@ -239,3 +239,28 @@ def test_old_recordings_real_copies_play_and_saved_again_ones_dont(songs, tmp_pa
             assert not got[k, f"{k}again.{again}"], (k, again, L[k + ".mp3"], L[f"{k}again.{again}"])
     assert got["96", "320.mp3"] and got["96", "real.flac"], (L["96.mp3"], L["320.mp3"])
     assert not got["128", "96again.mp3"] and not got["320", "128again.flac"]
+
+
+@needs_ffmpeg
+def test_old_recordings_at_another_loudness(songs, tmp_path):
+    async def both(f):
+        return (await bc.listen(str(tmp_path / f)))[1], await bc.holes(str(tmp_path / f))
+
+    def take(a, b):
+        return bc.more_detail(a[0], b[0]) or (bc.none_less(a[0], b[0]) and bc.fewer_holes(a[1], b[1]))
+    ff("-i", songs / "one.wav", "-f", "lavfi", "-i", "anoisesrc=c=pink:a=0.01:r=44100:d=40:seed=3", "-filter_complex",
+       "[0:a]lowpass=f=4500,lowpass=f=5000[m];[1:a]lowpass=f=12000[h];[m][h]amix=inputs=2:normalize=0,volume=0.7", "-ac", "2",
+       tmp_path / "old.wav")
+    ff("-i", tmp_path / "old.wav", "-b:a", "96k", tmp_path / "96.mp3")
+    for name, f in (("louder", "volume=4dB"), ("quieter", "volume=-6dB"), ("squashed", "acompressor=threshold=0.05:ratio=8:makeup=4")):
+        ff("-i", tmp_path / "old.wav", "-af", f, "-b:a", "320k", tmp_path / f"{name}.mp3")
+        ff("-i", tmp_path / "96.mp3", "-af", f, "-b:a", "320k", tmp_path / f"{name}again.mp3")
+
+    async def go():
+        return {f.name: await both(f.name) for f in tmp_path.iterdir()}
+    L = asyncio.run(go())
+    got = {b: take(L["96.mp3"], L[b]) for b in L if b.endswith(".mp3") and b != "96.mp3"}
+    print(got)
+    assert got["louder.mp3"] and got["quieter.mp3"]
+    for k in ("louder", "quieter", "squashed"):
+        assert not got[f"{k}again.mp3"], (k, L["96.mp3"], L[f"{k}again.mp3"])
