@@ -34,5 +34,5 @@
     });
   }
   if (!navigator.onLine) { setState("offline"); setStatus("Offline — music resumes when you reconnect"); }
-  hosts.pick();
+  (function () { var was = hosts.current(); hosts.pick().then(function (h) { if (h !== was) engine.moved(); }); })();
   perf.refine();

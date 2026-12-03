@@ -809,7 +809,7 @@
       // (back on screen with this try hearing nothing: it's let go and the next
       // one starts now, not up to 9 s later. A phone cuts a page's network in the background,
       // and a try made then just hangs.)
-      var mine = stuckTry = function () { if (Date.now() - lastData > 2000) fail("timeout"); };
+      var mine = stuckTry = function (now) { if (now || Date.now() - lastData > 2000) fail("timeout"); };
       function cleanup() { if (stuckTry === mine) stuckTry = null; clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
         if (settled) return; settled = true; cleanup();
@@ -1295,6 +1295,8 @@
       toDevice: function (t) { return t + srv.off; },
       dbg: function () { var el = cur; return { sp: streamPos(el), target: srv.sync && srv.clock != null ? syncTarget() : null, synced: synced, lag: lag(el), safe: safeLag(el), onClock: onClock(el), ct0: el._ct0, ct: el.currentTime, edge0: el._edge0, burst: el._burst, srv: srv, delay: CONFIG.SERVER_DELAY_S, src: el.src, rate: el.playbackRate}; },
       isOn: function () { return wanted; },
+      // (another address is used now: a try still waiting on the old one starts over on it)
+      moved: function () { if (connecting && stuckTry) { kicked = true; stuckTry(true); kicked = false; } },
       isPaused: function () { return !!interrupted || !audible(cur); },
       opus: function () { return useOpus; },
       // Seconds between a moment being due on the server and this listener hearing it:

@@ -269,11 +269,16 @@
     })();
     // The first address always has priority (raadio.xyz, or a relay the page was opened from);
     // the others only stand in while it doesn't answer. Which one worked last isn't remembered:
-    // one bad moment used to keep a listener on the old name for good.
-    var idx = 0;
+    // one bad moment used to keep a listener on the old name for good. Only that the first
+    // didn't answer is (where it's blocked, the next one starts straight away, not after a
+    // wait), until it answers again.
+    var down = list.length > 1 && store.get("raadio.down", null) === list[0];
+    var idx = down ? 1 : 0;
+    function firstUp() { idx = 0; down = false; store.del("raadio.down"); }
+    function firstDown() { if (!down && navigator.onLine !== false) { down = true; store.set("raadio.down", list[0]); } }
     store.del("raadio.host");
     setInterval(function () {                        // (standing in: back to the first once it answers)
-      if (idx !== 0 && !document.hidden && navigator.onLine !== false) probe(list[0], 0).then(function () { idx = 0; }, function () { /* not yet */ });
+      if (idx !== 0 && !document.hidden && navigator.onLine !== false) probe(list[0], 0).then(firstUp, function () { /* not yet */ });
     }, 60000);
 
     // Asks for the stream itself (not the page: a VPN or a relay that refuses foreign
@@ -297,15 +302,19 @@
       current: function () { return list[idx]; },
       count: function () { return list.length; },
       others: function () { return list.filter(function (_, i) { return i !== idx; }); },
-      next: function () { idx = (idx + 1) % list.length; return list[idx]; },
+      next: function () { if (idx === 0) firstDown(); idx = (idx + 1) % list.length; return list[idx]; },
       label: function (h) { try { return new URL(h || list[idx]).hostname; } catch (e) { return h; } },
       // a relay: an address that isn't one of ours (the page opened from a relay's own domain)
       isRelay: function () { return CONFIG.HOSTS.indexOf(list[idx]) === -1; },
       pick: function () {
         if (list.length < 2 || !Promise.any) return Promise.resolve(list[idx]);
-        // the first gets a head start: another is used only if it hasn't answered by then
-        return Promise.any(list.map(function (h, i) { return probe(h, i === 0 ? 0 : 2500); }))
-          .then(function (h) { idx = list.indexOf(h); return h; })
+        // the first gets a head start: another is used only if it hasn't answered by then (or
+        // at once if it's refused, or was down last time). It takes over again when it answers.
+        var first = probe(list[0], 0), answered = false;
+        first.then(function () { answered = true; firstUp(); }, function () { /* see below */ });
+        var late = new Promise(function (go) { if (down) go(); else { setTimeout(go, 2500); first.catch(go); } });
+        return Promise.any([first].concat(list.slice(1).map(function (h) { return late.then(function () { return probe(h, 0); }); })))
+          .then(function (h) { if (!answered) { firstDown(); idx = list.indexOf(h); } return list[idx]; })
           .catch(function () { return list[idx]; });
       }
     };
