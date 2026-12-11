@@ -2793,7 +2793,7 @@ body.dark-mode { --fl-black: #0e0c0b; }
 @keyframes grass-sway { from { transform: rotate(-3deg); } to { transform: rotate(3deg); } }
 
 /* =====================================================================
-   Studio, after the Stitch project "Raadio Studio Dashboard" (desktop + mobile).
+   Studio (desktop + mobile).
    Warm paper: a cream page, soft raised cards, sunken wells, ochre and coral accents,
    one caramel card and two night cards in the numbers.
    Narrow card (phone, and the normal card size): a page title per tab, cards in two
