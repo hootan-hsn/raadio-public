@@ -29,6 +29,7 @@ SHOW_NAME_MIN = 2            # names on the schedule (shown to listeners in "Com
 SHOW_NAME_MAX = 60
 MIN_PASSWORD = 8
 MAX_OFFSET = 6               # extra airings: any of the 6 days after the first
+MAX_AHEAD = 5 * 366 * 86400  # a first airing at most about 5 years away
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{2,32}$")
 MEDIA_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 KINDS = ("upload", "recording")
@@ -437,6 +438,10 @@ class Studio:
         out = {}
         if "startsAt" in data or not partial:
             out["starts_at"] = parse_time(data.get("startsAt"))
+            # A date past what datetime can hold (milliseconds sent as seconds, the year 9999
+            # plus a repeat day) would be saved, then stop the play loop each time it's read
+            if not out["starts_at"] <= time.time() + MAX_AHEAD:
+                raise ValueError("That date is too far away")
         if "repeat" in data or not partial:
             try:
                 out["repeat"] = max(1, min(MAX_REPEAT, int(data.get("repeat", 1))))
@@ -502,11 +507,11 @@ class Studio:
         fields = self._clean_fields(data, partial=True)
         if not fields:
             return self.get_schedule(sid)
-        self.get_schedule(sid)                                  # 404 if gone
+        before = self.get_schedule(sid)                         # 404 if gone
         if "starts_at" in fields and fields["starts_at"] < time.time() - 60:
             raise ValueError("Pick a time later than now")
         cols = {k: (json.dumps(v) if k == "offsets" else v) for k, v in fields.items()}
-        if "starts_at" in cols or "offsets" in cols:
+        if "starts_at" in cols and iso(cols["starts_at"]) != before["startsAt"]:
             cols["last_aired_at"] = None          # a new time counts as not aired yet
         cols["updated_at"] = time.time()
         with self._conn() as c:

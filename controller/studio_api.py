@@ -109,14 +109,14 @@ def build_router(studio: Studio, get_client_ip, max_upload_mb=50):
         recent = [t for t in failures.get(ip, []) if now - t < LOGIN_WINDOW]
         if len(recent) >= LOGIN_MAX_FAILURES:
             raise HTTPException(429, "Too many tries. Wait 15 minutes and try again.")
+        recent.append(now)                # counted before the check, so tries sent all at once count too
+        failures[ip] = recent
 
         username = str(data.get("username", ""))[:64]
         password = str(data.get("password", ""))[:256]
         # scrypt takes ~50 ms of CPU: run it off the event loop so audio never stutters
         user = await asyncio.to_thread(studio.authenticate, username, password)
         if not user:
-            recent.append(now)
-            failures[ip] = recent
             print(f"Studio: failed login for '{username}' from {masked(ip)}")
             raise HTTPException(401, "Wrong username or password")
 
