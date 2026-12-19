@@ -308,7 +308,7 @@
       clearInterval(fadeT); fadeT = 0;
       if (!bed) return;
       var b = bed;
-      if (!canFade || !ms) { try { b.pause(); } catch (e) { /* ignore */ } return; }
+      if (!canFade || !ms) { try { b.pause(); } catch (e) { /* ignore */ } offStage(b, true); return; }
       var s0 = performance.now(), v0 = b.volume;
       fadeT = setInterval(function () {
         var q = Math.min(1, (performance.now() - s0) / ms);

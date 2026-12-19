@@ -20,6 +20,14 @@
 
   function setStatus(text) { setText(ui.status, text); }
 
+  // Android stops ("freezes") an app some 10 s after it goes quiet in the background. A call
+  // pauses the radio, so Chrome was frozen during any call longer than that, and when the phone
+  // gave the sound back nobody was there to take it: the radio stayed off until it was opened.
+  // While the phone has the sound the radio still counts as playing, which keeps Chrome awake,
+  // for half an hour at most. The price: Chrome drops a press of Play or Pause on the lock
+  // screen or a headset meanwhile. It does pass on Next and Previous, so those bring the radio
+  // back (see setupMediaSession).
+  var KEEP_AWAKE = /Android/.test(navigator.userAgent) && /Chrome\//.test(navigator.userAgent), awakeTimer = 0;
   function setState(next) {
     state = next;
     ui.player.classList.toggle("is-live", next === "live");
@@ -32,7 +40,10 @@
     });
     ui.playBtn.setAttribute("aria-label", playing ? "Stop" : "Play");
     if ("mediaSession" in navigator) {
-      try { navigator.mediaSession.playbackState = playing ? "playing" : "paused"; } catch (e) { /* ignore */ }
+      var wait = next === "paused" && KEEP_AWAKE;
+      clearTimeout(awakeTimer);
+      if (wait) awakeTimer = setTimeout(function () { if (state === "paused") try { navigator.mediaSession.playbackState = "paused"; } catch (e) { /* ignore */ } }, 1800000);
+      try { navigator.mediaSession.playbackState = playing || wait ? "playing" : "paused"; } catch (e) { /* ignore */ }
     }
     wave.setLive(next === "live");
   }

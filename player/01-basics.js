@@ -320,3 +320,9 @@
     };
   })();
 
+  // A player with nothing to play now (the silent loop, a stream just let go, a skip's sound) is muted on an iPhone and iPad. Safari picks one player to stand for the page
+  // on the lock screen, and picked one of these, emptied or paused, over the stream playing: it
+  // told the phone the radio was paused, and the first press of pause came to the page as play
+  // and did nothing (seen in WebKit's own log). It passes over a muted one.
+  var QUIET_IDLE = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  function offStage(el, idle) { if (QUIET_IDLE) try { el.muted = idle; } catch (e) { /* ignore */ } }

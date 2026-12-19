@@ -933,8 +933,12 @@
     set("stop", function () { engine.stop(); });
     // ⏭ dislikes the song, ⏮ likes it (the cover says which is which: a page can't put its own
     // buttons or icons in the notification, only the standard ones)
-    set("nexttrack", function () { voteSkip("headset"); });
+    // (Paused by the phone, there's no song to like or dislike: either one brings the radio back,
+    // see KEEP_AWAKE)
+    function back() { if (!engine.isHeld()) return false; engine.back(); return true; }
+    set("nexttrack", function () { if (!back()) voteSkip("headset"); });
     set("previoustrack", function () {
+      if (back()) return;
       var b = $("save-btn");                         // (the like key: it says what it did)
       if (b && !b.hidden && !b.disabled) b.click();
     });

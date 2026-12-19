@@ -331,6 +331,12 @@
     };
   })();
 
+  // A player with nothing to play now (the silent loop, a stream just let go, a skip's sound) is muted on an iPhone and iPad. Safari picks one player to stand for the page
+  // on the lock screen, and picked one of these, emptied or paused, over the stream playing: it
+  // told the phone the radio was paused, and the first press of pause came to the page as play
+  // and did nothing (seen in WebKit's own log). It passes over a muted one.
+  var QUIET_IDLE = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+  function offStage(el, idle) { if (QUIET_IDLE) try { el.muted = idle; } catch (e) { /* ignore */ } }
   /* ---------------- Audio engine ----------------
      Two <audio> elements. A new connection is prepared on the idle one while the
      current one finishes its buffered audio, then they crossfade. A near-silent
@@ -345,6 +351,7 @@
     var gen = 0, held = null, holdTimer = null, fadeTimer = null;
     var lastTime = 0, lastAdvance = 0, lastBufEnd = 0, lastGrow = 0;
     var interrupted = 0, intTimer = 0;     // when the phone paused us (see the "pause" listener)
+    var probing = 0, lastTryAt = 0, tryAway = false;   // (see probe; tryAway: the last start was made in the background)
     var bufDelay = 7; // seconds buffered ahead (Icecast's burst, see streamInfo); set from the stream on each connect (resetWatch)
     // The moment being heard, on this device's clock, driven by the audio element's own
     // playback position: it moves exactly as the sound does (stops on a stall, speeds up
@@ -418,23 +425,85 @@
       // you return to Raadio or press play on the lock screen.
       el.addEventListener("pause", function () {
         if (el !== cur || !wanted || el.ended || !el.getAttribute("src") || el.src === keep.src) return;
-        if (fadeTimer || interrupted) return;
-        interrupted = Date.now();
-        emit("state", "paused");
-        clearTimeout(intTimer);
-        // not back within 20 s: let the connection go (no data used while it waits)
-        intTimer = setTimeout(function () {
-          if (interrupted && cur.paused) { gen++; release(cur); release(nxt); stopKeep(); connecting = false; }
-        }, 20000);
+        if (interrupted) return;
+        if (fadeTimer) {
+          // Mid-crossfade it's either the phone, which pauses both streams, or the browser: Chrome
+          // on Android pauses a stream that was still quiet while the page is in the background.
+          // Start that one again; if the phone won't, it's an interruption after all. (Told apart
+          // a moment later: the two pauses come one by one)
+          var other = nxt;
+          setTimeout(function () {
+            if (el !== cur || !wanted || interrupted || !el.paused) return;
+            if (fadeTimer && other.paused) { interrupt(); return; }
+            var again = el.play();
+            if (again && again.catch) again.catch(function () { if (el === cur && wanted && el.paused && !interrupted) interrupt(); });
+          }, 150);
+          return;
+        }
+        interrupt();
       });
       el.addEventListener("play", function () {
-        if (el !== cur || !interrupted) return;
+        if (el !== cur || !interrupted || probing) return;
         var away = Date.now() - interrupted;
         interrupted = 0; clearTimeout(intTimer);
         // handed back quickly: carry on; after a longer pause, jump back to what's on air now
         if (away > 8000) connect("resume"); else emit("state", "live");
       });
     });
+
+    var ANDROID_PHONE = /Android/.test(navigator.userAgent);
+    function interrupt() {
+      interrupted = Date.now();
+      // (a switch of quality under way is let go: its new stream went on by itself, kept asking
+      // the phone for the sound back during a call, and left the radio off after it)
+      endFade();
+      if (weak.drop) weak.drop();
+      emit("state", "paused");
+      clearTimeout(intTimer);
+      // not back within 20 s: let the connection go. The paused player itself stays as it is:
+      // it's the one Android gives the sound back to when a call is over
+      intTimer = setTimeout(function () {
+        if (interrupted && cur.paused) { gen++; release(nxt); stopKeep(); connecting = false; if (cur._feed) cur._feed.stop(); }
+      }, 20000);
+      // A call in the first seconds of a stream started in the background: Android hadn't come
+      // to know it yet, and doesn't give it the sound back. So it's tried again now and then, at
+      // a whisper, for as long as a call may ring or be short (see probe)
+      if (ANDROID_PHONE && document.hidden && tryAway && Date.now() - lastTryAt < 5000) {
+        probesTo = interrupted + 300000;
+        clearTimeout(probeT); probeT = setTimeout(probe, 5000);
+      }
+    }
+    // Back on screen after the phone took the sound (Android). An incoming call lights the
+    // screen up and shows the page for a moment while it's still ringing, and any sound tried
+    // then is refused. Worse, Android then no longer gives the sound back to the paused stream
+    // when the call is over: declined with a message, the radio stayed off until it was opened.
+    // So nothing is tried until the page has stayed on screen a moment; then the paused stream
+    // itself is tried, at a whisper. Let play, it goes on as usual. Refused, a call is on (other
+    // apps give way, calls don't), so it's tried again every few seconds until that's over.
+    var probeT = 0, probesTo = 0;
+    function probeSoon() {
+      clearTimeout(probeT);
+      probeT = setTimeout(function () { if (!document.hidden) { probesTo = Date.now() + 600000; probe(); } }, 1500);
+    }
+    function probe() {
+      clearTimeout(probeT); probeT = 0;
+      if (probing || !wanted || !interrupted || !cur.paused) return;
+      var el = cur, vol = el.volume, mine = interrupted;
+      probing = 1;
+      try { el.volume = WHISPER; } catch (e) { /* ignore */ }
+      var done = function () {
+        if (!probing) return;
+        probing = 0;
+        try { el.volume = vol; } catch (e) { /* ignore */ }
+        if (el !== cur || !wanted || interrupted !== mine) return;
+        if (!el.paused) { interrupted = 0; clearTimeout(intTimer); connect("resume"); }
+        else if (Date.now() < probesTo) probeT = setTimeout(probe, 5000);
+      };
+      var p;
+      try { p = el.play(); } catch (e) { done(); return; }
+      if (p && p.catch) p.catch(function () { done(); });
+      setTimeout(done, 700);
+    }
 
     keep.loop = true;
     keep.preload = "auto";
@@ -512,12 +581,14 @@
     function release(el) {
       if (el._feed) { el._feed.stop(); el._feed = null; }
       el._g0 = null;                   // (its side clock was for the stream it had: see openStream)
+      el._stepping = false;
       try { el.pause(); } catch (e) { /* ignore */ }
       el.removeAttribute("src");
       try { el.load(); } catch (e) { /* ignore */ }
       el.volume = 1;
       el.playbackRate = 1;
       el.preload = "none";
+      offStage(el, true);
     }
 
     function audible(el) { return !!el.getAttribute("src") && el.src !== keep.src && !el.paused && !el.ended && el.readyState >= 2; }
@@ -610,6 +681,18 @@
       return now - srv.off - srv.clock + z;
     }
     var synced = false, nudging = false;
+    // Safari, and every browser on an iPhone or iPad (Safari underneath). Its playhead is read in
+    // coarse steps and each small jump or change of speed is heard there, so once in step it's
+    // left alone until it's off by seconds, or everyone jumps (a skip: lastCut)
+    var SAFARI = QUIET_IDLE || (function () {
+      var u = navigator.userAgent; return /Safari\//.test(u) && !/Chrome\/|Chromium|CriOS|FxiOS|EdgiOS|Edg\/|OPR\/|Android/.test(u);
+    })();
+    var SAFARI_HOLD = 3, cutAtJump = 0;
+    function lastCut() {
+      var y = srv.sync, now = Date.now() / 1000, at = 0;
+      if (y) for (var i = 0; i < y.cuts.length; i++) if (y.cuts[i].at + srv.off <= now) at = Math.max(at, y.cuts[i].at);
+      return at;
+    }
     function syncing() { return !!srv.sync && srv.clock != null && streamPos(cur) != null; }
     // ---- Firefox (Gecko) ----
     // Its playhead can't be read or steered as Chrome's and Safari's can, and this sync made
@@ -651,6 +734,7 @@
       if (!audible(el)) return;
       var sp = streamPos(el);
       if (sp == null) { synced = false; return; }
+      if (el._stepping || (SAFARI && el._g0 != null && el.seeking && performance.now() - (el._sought || 0) < 2000)) return;   // (see stepIn; a jump whose sound is still to come in)
       var t = syncTarget(), now = performance.now(), g = null;
       if (GECKO && !(g = geckoPos(el, sp, now))) return;
       if (g) sp = g.sp;
@@ -665,12 +749,19 @@
         el._learnt = true;
         if (Math.abs(err) < (g ? 0.15 : 0.5)) el._lead = clamp((el._lead || 0) - err, -0.1, 0.4);
       }
+      if (SAFARI && synced && Math.abs(err) <= SAFARI_HOLD && lastCut() === cutAtJump) return;
       if (Math.abs(err) > 0.06) {
         // off by more than a hair (just started, a cut, back from a stall): jump there, if it's
         // in hand. (Not in hand: what everyone hears now never came here, or a relay sends
         // too little; it plays on by itself.)
+        // (what's in hand is on the player's own clock. Safari counts plain Opus from 0: taken as
+        // the stream's own time, nothing was ever in hand there, so an iPhone stayed ~4 s behind
+        // everyone, and after a skip it played the old song to its end. Not Firefox: there a jump
+        // in a plain stream hangs, silent, for ~14 s)
+        var tt = t - (el._feed || onClock(el) || GECKO ? 0 : el._g0);
         var b = el.buffered;
-        if (b.length && t >= b.start(0) && t <= bufferedEnd(el) - 0.5) {
+        if (b.length && tt >= b.start(0) && tt <= bufferedEnd(el) - 0.5) {
+          cutAtJump = lastCut();
           setPos(el, t + (el._lead != null ? el._lead : el._feed ? 0.03 : seekLead));
           el._sought = now; el._learnt = false;
           if (!synced) emit("synced", { by: err });
@@ -680,6 +771,7 @@
         return;
       }
       synced = true;
+      if (SAFARI) { cutAtJump = lastCut(); return; }
       if (g) return;                                         // (Firefox never changes speed: see geckoPos)
       // a few hundredths off (the devices' sound clocks run a hair apart): 0.2% faster or
       // slower until it's back (a pitch change of 3 cents, too small to hear: a semitone is 100)
@@ -1048,8 +1140,11 @@
       return Math.min(14, 32768 / bps * 1.08 + 0.6);
     }
 
-    function startKeep() { if (keep.paused) { var p = keep.play(); if (p && p.catch) p.catch(function () {}); } }
-    function stopKeep() { if (!keep.paused) keep.pause(); }
+    // (Safari starts it again by itself too, on coming back to the page)
+    var keepOn = false;
+    keep.addEventListener("play", function () { if (!keepOn) keep.pause(); });
+    function startKeep() { keepOn = true; if (keep.paused) { offStage(keep, false); var p = keep.play(); if (p && p.catch) p.catch(function () {}); } }
+    function stopKeep() { keepOn = false; if (!keep.paused) keep.pause(); offStage(keep, true); }
 
     // iOS needs each element started once inside a tap; Chrome doesn't care.
     function unlock() {
@@ -1078,6 +1173,12 @@
     }
 
     function connect(reason) {
+      // paused by the phone: it waits for the phone to give the sound back, or for the listener
+      // to come back or press play ("resume"). The line returning during a call (mobile data
+      // often stops for one) started a try that the call refused, and Android then never gave
+      // the sound back; and while another app played, the radio would have started over it.
+      if (interrupted && reason !== "resume") return;
+      lastTryAt = Date.now(); tryAway = document.hidden;
       if (weak.op) { clearInterval(weak.jt); weak.jt = 0; if (weak.op !== cur) release(weak.op); weak.op = null; }
       interrupted = 0; clearTimeout(intTimer);
       var my = ++gen;
@@ -1248,6 +1349,33 @@
       }, 30);
     }
 
+    // Opus in Safari, coming in: from its burst's start into step with everyone, under the tuning
+    // sound. Only once the stream moves: a seek made while it's starting (or muted, not heard
+    // yet) is dropped by Safari, which then says it's seeking for good.
+    function stepIn(my, el) {
+      var s0 = performance.now(), sought = 0, c0 = el.currentTime;
+      var w = setInterval(function () {
+        var now = performance.now(), sp = streamPos(el);
+        var over = my !== gen || cur !== el || !wanted || interrupted;
+        if (!over && sp != null && srv.sync && now - s0 < 6000) {
+          if (el.seeking ? sought && now - sought < 2000 : el.currentTime < (sought ? el._seekCt : c0) + 0.03) return;
+          if (el.seeking || Math.abs(sp - syncTarget()) > 0.2) {
+            // (a slow line: that moment may not be here yet. A jump there sat silent until it was,
+            // 11 s once; so the music plays on from where it is, and the sync jumps once it can)
+            if (syncTarget() - el._g0 <= bufferedEnd(el) - 0.5) {
+              setPos(el, syncTarget() + seekLead);
+              sought = el._sought = now; el._learnt = true;
+              return;
+            }
+            if (now - s0 < 1000) return;
+          }
+        }
+        clearInterval(w);
+        el._stepping = false;
+        if (!over) { cutAtJump = lastCut(); emit("state", "live"); }
+      }, 20);
+    }
+
     function promote(my, el, old) {
       if (my !== gen || !wanted) { release(el); return; }
       if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; fadeEnd = null; }
@@ -1256,6 +1384,9 @@
       clearInterval(volTimer); volTimer = 0;
       el.muted = ducked && !canFade;
       el.volume = ducked ? (canFade ? WHISPER : 1) : fade ? 0 : (soft && canFade ? 0.15 : 1);   // (mid-skip: stays down)
+      // (Opus in Safari starts where its burst does, ~4 s behind everyone: see stepIn)
+      var aimed = SAFARI && !GECKO && !el._feed && el._g0 != null && !!srv.sync && srv.clock != null && !onClock(el) && syncTarget() - el._g0 > 0.3;
+      if (aimed) el._stepping = true;
       var p = el.play(), settled = false;
       // The phone may neither start the sound nor refuse it (during a phone call, some just
       // never answer). Waiting on that left the player stuck "connecting", and the next tap
@@ -1279,7 +1410,7 @@
         stopKeep();
         starving = false;
         if (fade) crossfade(old, el); else release(old);
-        emit("state", "live");
+        if (aimed) stepIn(my, el); else emit("state", "live");
         emit("track");
       }).catch(function (err) {
         if (settled || my !== gen) return;
@@ -1425,8 +1556,9 @@
     // with the one playing to the hundredth of a second and crossfaded in (as a skip lands):
     // no jump, no gap. (MP3, or a browser without that clock: a plain crossfade.)
     // Only while the listener has HQ chosen; picking Saver or HQ by hand turns it off.
+    var IPHONE_START = 0.05;         // from play() on a paused stream to its sound, on iPhones
     var weak = {
-      low: startLow, stalls: [], last: 0, downAt: 0, upAt: 0, need: startLow ? 20000 : 10000, flaps: 0, op: null, jt: 0,
+      low: startLow, stalls: [], last: 0, downAt: 0, upAt: 0, need: startLow ? 20000 : 10000, flaps: 0, op: null, jt: 0, drop: null,
       busy: function () { return !wanted || connecting || held || !!rushTimer || !!weak.op || !audible(cur); },
       stalled: function (ms) {
         var now = Date.now();
@@ -1480,10 +1612,18 @@
       openStream(op, streamUrl());
       var my = gen, t0 = Date.now(), ok = 0;
       weak.op = op;
+      var begun = false, aim = null, aimAt = 0, ahead1 = 0.6, going = 0;
       var p = op.play();
-      if (p && p.catch) p.catch(function () { if (weak.op === op) fail(); });
+      if (p && p.catch) p.then(function () { begun = true; }).catch(function () { if (weak.op === op) fail(); });
       function fail() { clearInterval(weak.jt); weak.jt = 0; weak.op = null; if (op !== cur) release(op); if (my === gen && wanted) connect("quality"); }
+      // the phone paused the radio (see interrupt): let go of the new stream
+      weak.drop = function () {
+        weak.drop = null;
+        if (weak.op !== op || op === cur) return;
+        clearInterval(weak.jt); weak.jt = 0; weak.op = null; release(op);
+      };
       function swap() {
+        weak.drop = null;
         clearInterval(weak.jt); weak.jt = 0; weak.op = null;
         var old = cur;
         cur = op; nxt = old;
@@ -1516,7 +1656,40 @@
           while (nowS - hist[0][0] > 1) hist.shift();
           var mc = -1e9, mo = -1e9;
           hist.forEach(function (x) { mc = Math.max(mc, x[1]); mo = Math.max(mo, x[2]); });
-          var to = mc + nowS - (srv.clock + srv.off + op._g0);         // (op's time for what's playing)
+          // (op's time for what's playing. The skips so far are put back: the readings are less
+          // them, the stream isn't. Without that it waited as long as all of them together, minutes,
+          // and the switch never came)
+          var to = mc + nowS + cutsBefore(streamPos(cur)) - (srv.clock + srv.off + op._g0);
+          if (!canFade) {
+            // (iPhones: there's no whisper there, only muted, and muted, Safari never finishes a
+            // seek: the new stream hung until the 15 s were up, then the player reconnected and
+            // the music jumped. Paused is silent too, and then a seek is done at once. So: paused,
+            // put a little ahead of the music, and started the moment the music gets there)
+            if (!begun || going) return;
+            if (!op.paused) { op.pause(); return; }
+            if (nowS - hist[0][0] < 0.8) return;
+            if (to + ahead1 < 0.05) { t0 = Math.max(t0, Date.now() - to * 1000); return; }
+            if (aim == null) {
+              op.muted = false;
+              aim = to + ahead1; aimAt = Date.now();
+              try { op.currentTime = aim; } catch (e) { fail(); }
+              return;
+            }
+            var left = aim - to - IPHONE_START;                           // (s until it has to start)
+            if (op.seeking ? Date.now() - aimAt > 1500 : left < -0.03) { aim = null; ahead1 = Math.min(3, ahead1 * 2); return; }   // (missed it: further ahead)
+            if (op.seeking || left > 0.1) return;
+            going = setTimeout(function () {
+              if (my !== gen || weak.op !== op) return;
+              var pp = op.play();
+              if (pp && pp.catch) pp.catch(function () { if (weak.op === op) fail(); });
+              var s0 = performance.now(), w = setInterval(function () {
+                if (weak.op !== op) { clearInterval(w); return; }
+                if (op.currentTime > aim + 0.005) { clearInterval(w); swap(); }       // (heard: the old one goes)
+                else if (performance.now() - s0 > 1500) { clearInterval(w); fail(); }
+              }, 10);
+            }, Math.max(0, left * 1000));
+            return;
+          }
           function seekTo() {
             try { op.currentTime = to + seekLead; } catch (e) { fail(); return; }
             seekAt = Date.now(); hist = []; seekCt = op.currentTime;
@@ -1561,6 +1734,7 @@
     }
 
     function play() {
+      probing = 0; clearTimeout(probeT); probeT = 0;
       if (wanted) {                    // interrupted by the phone: back on air
         if (interrupted && !connecting) connect("resume");
         return;
@@ -1571,8 +1745,18 @@
       connect("start");
     }
 
+    // Next or Previous on a headset or the notification while the phone has paused it: back on
+    // air. On Android at a whisper first (see probe): if it's a call that has the sound, the
+    // phone refuses, and it's tried again until the call is over.
+    function heldPlayer() { return ANDROID_PHONE && cur.paused && !cur.error && cur.readyState >= 2 && !!cur.getAttribute("src") && cur.src !== keep.src; }
+    function back() {
+      if (!interrupted) return;
+      if (heldPlayer()) { probesTo = Date.now() + 600000; probe(); } else play();
+    }
+
     function stop() {
       wanted = false;
+      probing = 0; clearTimeout(probeT); probeT = 0;
       interrupted = 0; clearTimeout(intTimer);
       gen++;
       clearInterval(volTimer); volTimer = 0;
@@ -1597,7 +1781,8 @@
       if (document.hidden && wanted) {
         try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
       }
-      if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
+      if (document.visibilityState === "visible" && wanted && interrupted && heldPlayer()) probeSoon();
+      else if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
       else if (document.visibilityState === "visible" && wanted) unstick();
     });
     window.addEventListener("online", function () {
@@ -1612,6 +1797,7 @@
       on: on,
       play: play,
       stop: stop,
+      back: back,
       toggle: function () { if (wanted && !interrupted) stop(); else play(); },
       warm: warm,
       skip: function () { if (wanted && !CONFIG.CONTINUOUS_STREAM) connect("skip"); },
@@ -1631,6 +1817,7 @@
       // (another address is used now: a try still waiting on the old one starts over on it)
       moved: function () { if (connecting && stuckTry) { kicked = true; stuckTry(true); kicked = false; } },
       isPaused: function () { return !!interrupted || !audible(cur); },
+      isHeld: function () { return !!interrupted; },
       opus: function () { return useOpus; },
       // Seconds between a moment being due on the server and this listener hearing it:
       // this browser's buffer (smoothed, see the watchdog) less the stream's edge
@@ -1979,7 +2166,7 @@
       clearInterval(fadeT); fadeT = 0;
       if (!bed) return;
       var b = bed;
-      if (!canFade || !ms) { try { b.pause(); } catch (e) { /* ignore */ } return; }
+      if (!canFade || !ms) { try { b.pause(); } catch (e) { /* ignore */ } offStage(b, true); return; }
       var s0 = performance.now(), v0 = b.volume;
       fadeT = setInterval(function () {
         var q = Math.min(1, (performance.now() - s0) / ms);
@@ -2059,6 +2246,14 @@
 
   function setStatus(text) { setText(ui.status, text); }
 
+  // Android stops ("freezes") an app some 10 s after it goes quiet in the background. A call
+  // pauses the radio, so Chrome was frozen during any call longer than that, and when the phone
+  // gave the sound back nobody was there to take it: the radio stayed off until it was opened.
+  // While the phone has the sound the radio still counts as playing, which keeps Chrome awake,
+  // for half an hour at most. The price: Chrome drops a press of Play or Pause on the lock
+  // screen or a headset meanwhile. It does pass on Next and Previous, so those bring the radio
+  // back (see setupMediaSession).
+  var KEEP_AWAKE = /Android/.test(navigator.userAgent) && /Chrome\//.test(navigator.userAgent), awakeTimer = 0;
   function setState(next) {
     state = next;
     ui.player.classList.toggle("is-live", next === "live");
@@ -2071,7 +2266,10 @@
     });
     ui.playBtn.setAttribute("aria-label", playing ? "Stop" : "Play");
     if ("mediaSession" in navigator) {
-      try { navigator.mediaSession.playbackState = playing ? "playing" : "paused"; } catch (e) { /* ignore */ }
+      var wait = next === "paused" && KEEP_AWAKE;
+      clearTimeout(awakeTimer);
+      if (wait) awakeTimer = setTimeout(function () { if (state === "paused") try { navigator.mediaSession.playbackState = "paused"; } catch (e) { /* ignore */ } }, 1800000);
+      try { navigator.mediaSession.playbackState = playing || wait ? "playing" : "paused"; } catch (e) { /* ignore */ }
     }
     wave.setLive(next === "live");
   }
@@ -3824,8 +4022,12 @@
     set("stop", function () { engine.stop(); });
     // ⏭ dislikes the song, ⏮ likes it (the cover says which is which: a page can't put its own
     // buttons or icons in the notification, only the standard ones)
-    set("nexttrack", function () { voteSkip("headset"); });
+    // (Paused by the phone, there's no song to like or dislike: either one brings the radio back,
+    // see KEEP_AWAKE)
+    function back() { if (!engine.isHeld()) return false; engine.back(); return true; }
+    set("nexttrack", function () { if (!back()) voteSkip("headset"); });
     set("previoustrack", function () {
+      if (back()) return;
       var b = $("save-btn");                         // (the like key: it says what it did)
       if (b && !b.hidden && !b.disabled) b.click();
     });
@@ -7715,7 +7917,7 @@
       return '<svg class="fl ' + (cls || "") + '" viewBox="0 0 140 70" aria-hidden="true">' +
         net("flyWing", "fl-wing fl-wing--far") +
         '<g class="fl-flybody">' + net("fly") + tip("fly") + hat(EYE.fly, 1.45) + eye(EYE.fly) + '</g>' +
-        net("flyWing", "fl-wing fl-wing--near") + '</svg>';
+        net("flyWing", "fl-wing fl-wing--near") + room(-20, -30, 180, 130) + '</svg>';
     }
     // The standing bird's neck is a chain that bends. RIG has its joint on the body, the
     // widths along it, the places of the corners down each side (closer together round the
@@ -7786,7 +7988,7 @@
         R = R.map(function (p, j) { return turn(p, RIG.uR[j]); });
         T = turn(T, 1);
       }
-      return { L: L, R: R, tip: T, ha: A[Math.max(0, n - 9)] };
+      return { L: L, R: R, tip: T, ha: A[Math.max(0, n - 9)], ax: A[r], f: Math.cos(Math.PI * tt) };
     }
     function neckShape(a, s, jd, jr, tt) { return bandOf(chainXY(a, s, jd, jr), tt); }
     function f1(v) { return Math.round(v * 10) / 10; }
@@ -7821,10 +8023,24 @@
         EYE_R = Math.min(2, best * 0.86);
       }
       var e = EYE_TRI < 0 ? [sh.tip[0], sh.tip[1]] : incentre(seq[EYE_TRI], seq[EYE_TRI + 1], seq[EYE_TRI + 2]);
-      return { rim: rim, lines: lines, tip: tipD, eye: [e[0], e[1]], at: sh.tip, ha: sh.ha };
+      return { rim: rim, lines: lines, tip: tipD, eye: [e[0], e[1]], at: sh.tip, ha: sh.ha, ax: sh.ax, f: sh.f };
     }
     var UP = neckDraw(neckShape(RIG.P.up.a, RIG.P.up.s)), HA_UP = UP.ha;
     var EYE_UP = [f1(UP.eye[0]), f1(UP.eye[1]), Math.round(EYE_R * 100) / 100];
+    // The hat sits on the crown and goes with the head: turned as the head is (it used to stay
+    // level, across the beak of a bowed head), and narrowing and opening out the other way with
+    // it when the neck swings round to look back
+    function hatTurn(d) {
+      var t = d.ha - HA_UP, c = Math.cos(t), s = Math.sin(t), nx = -Math.sin(d.ax), ny = Math.cos(d.ax), g = d.f - 1;
+      var k1 = g * (nx * c + ny * s), k2 = g * (ny * c - nx * s);
+      var a = c + nx * k1, b = s + ny * k1, e = -s + nx * k2, f = c + ny * k2;
+      return "matrix(" + a.toFixed(3) + " " + b.toFixed(3) + " " + e.toFixed(3) + " " + f.toFixed(3) + " " +
+        f1(d.eye[0] - a * EYE_UP[0] - e * EYE_UP[1]) + " " + f1(d.eye[1] - b * EYE_UP[0] - f * EYE_UP[1]) + ")";
+    }
+    // Nothing to see: it only tells the browser how much room a drawing can take up (a hat on
+    // a head thrown back is well outside the drawing's own box). Safari works that out once,
+    // and cut off whatever moved out past it later.
+    function room(x, y, w, h) { return '<path class="fl-room" d="M' + x + " " + y + "h" + w + "v" + h + "h" + (-w) + 'Z"/>'; }
     // sunglasses, drawn round the eye (0, 0): the near lens over it, a sliver of the far lens
     // beyond the bridge of the beak, the arm back over the head
     var SHADES = '<g class="fl-shades"><path class="fl-lens" d="M-3 -1.7H2.7Q3.2 -1.7 3.1 -1.1L2.5 1.4Q2.3 2.1 1.6 2.1H-1.9Q-2.6 2.1 -2.8 1.4L-3.4 -1.1Q-3.5 -1.7 -3 -1.7Z' +
@@ -7849,14 +8065,15 @@
       return '<defs><clipPath id="' + id + '"><path clip-rule="evenodd" d="M-60 -60H140V180H-60Z' + RIG.clip + '"/></clipPath></defs>' +
         '<g class="fl-headgroup" clip-path="url(#' + id + ')"><g><path class="fl-net" d="' + UP.lines + '"/><path class="fl-rim" d="' + UP.rim + '"/></g>' +
         '<path class="fl-tip" d="' + UP.tip + '"/>' +
-        '<g class="fl-eyeat">' + hat(EYE_UP) + eye(EYE_UP, scale) + shut(EYE_UP) + '</g>' + SHADES +
-        '<g class="fl-fish" transform="' + fishAt(UP.at) + '"><path class="fl-rim" d="' + FISH + '"/></g></g>';
+        '<g class="fl-eyeat">' + eye(EYE_UP, scale) + shut(EYE_UP) + '</g>' + SHADES +
+        '<g class="fl-fish" transform="' + fishAt(UP.at) + '"><path class="fl-rim" d="' + FISH + '"/></g></g>' +
+        '<g class="fl-hatat">' + hat(EYE_UP) + '</g>';      // (outside the clip: a hat is never cut by the body)
     }
     function svgStanding(cls) {
       // (the body can lean forward over its legs; for dancing, its wings flick open above its back)
       return '<svg class="fl ' + (cls || "") + '" viewBox="0 0 70 110" aria-hidden="true">' + net("standLegs") +
         '<g class="fl-lean"><g class="fl-wingup">' + net("standWing", "fl-wingup-far") + net("standWing") + '</g>' +
-        net("stand", "fl-body") + '<path class="fl-rim fl-chest" d="' + RIG.chest + '" opacity="0"/>' + headgroup() + '</g></svg>';
+        net("stand", "fl-body") + '<path class="fl-rim fl-chest" d="' + RIG.chest + '" opacity="0"/>' + headgroup() + '</g>' + room(-40, -40, 150, 160) + '</svg>';
     }
     // side on, for the catch window: one eye on you; now and then it swings its neck round
     // to look with the other eye, like a real bird (act(svg, "look"))
@@ -7884,7 +8101,8 @@
       bump: ["toss", -6, -2.6, 0],                       // ...and heading it up
       startle: ["up", -8, -3, 0],                        // tapped: neck shoots up, head back
       landA: ["up", -7, -2.4, 0],                        // touching down: the neck still up from the flight...
-      crouch: ["up", 9, 2.6, 0]                          // about to take off: neck drawn in, head down
+      crouch: ["up", 9, 2.6, 0],                         // about to take off: neck drawn in, head down
+      peer: ["up", 9, 2, 0]                              // looking down at the water
     };
     // How a move goes: eased in and out, or out only, or past the pose and back ("back", a
     // little; "snap", more: quick moves have a little follow-through)
@@ -7901,11 +8119,16 @@
     // "shades-beak"/"shades-on", and "note"/"feather" (for the page: a note sung, a feather
     // let go). The ones that repeat go round for a while.
     var ACTS = {
-      fish: [["up", 250], ["reach", 850, null, "inout", 0.3], ["feed", 750, null, "out", 0.3], ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1],
-             ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1], ["reach", 650, "fish", "inout", -0.2], ["up", 760, null, "back", 0.25], ["up", 800],
-             ["toss", 280, null, "out", 0.1], ["toss", 160, "gulp"], ["up", 520, null, "back", 0.2]],
-      sleep: [["up", 300], ["rest", 1100, "shut", "inout", 0.25], ["tuck", 700, null, "inout", -0.35, "pos"], ["tuck", 5200],
-              ["rest", 650, "open", "inout", 0.35, "pos"], ["up", 900, null, "back", 0.25]],     // (the head dives in first, and comes out last)
+      // (it eyes the water, dips and comes up with nothing, looks about, goes down again and has
+      // one, shows it off to both sides, and swallows it)
+      fish: [["up", 250], ["peer", 650, null, "inout", 0.25], ["peer", 400], ["reach", 800, null, "inout", 0.3], ["feed", 650, null, "out", 0.3], ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1],
+             ["reach", 520, null, "inout", -0.2], ["up", 680, null, "back", 0.25], ["lookL", 380], ["lookL", 320], ["peer", 520, null, "inout", 0.25], ["peer", 350],
+             ["reach", 650, null, "inout", 0.3], ["feed", 550, null, "out", 0.3], ["dab", 340, null, "inout", 0.1], ["feed", 340, null, "inout", 0.1],
+             ["dab", 340, null, "inout", 0.1], ["reach", 650, "fish", "inout", -0.2], ["up", 760, null, "back", 0.25], ["up", 350], ["lookR", 380], ["lookR", 420], ["lookL", 480], ["lookL", 420],
+             ["up", 320], ["toss", 280, null, "out", 0.1], ["toss", 160, "gulp"], ["up", 520, null, "back", 0.2]],
+      // (it nods off, catches itself, nods again, and only then gives in; awake, it stretches)
+      sleep: [["up", 300], ["crouch", 1000, null, "inout", 0.3], ["up", 260, null, "snap", 0.1], ["up", 450], ["crouch", 900, null, "inout", 0.3], ["rest", 1100, "shut", "inout", 0.25], ["tuck", 700, null, "inout", -0.35, "pos"], ["tuck", 5600],
+              ["rest", 650, "open", "inout", 0.35, "pos"], ["up", 900, null, "back", 0.25], ["startle", 650, null, "inout", 0.3], ["startle", 350], ["up", 600, null, "inout", 0.3]],     // (the head dives in first, and comes out last)
       walk: [], idle: [], dance: [], look: [], cheer: [],
       take: [["upT", 160, null, "inout", 0]],
       heart: [["up", 300], ["heart", 1400, null, "inout", 0.35], ["heart", 700], ["nuzzle", 480], ["heart", 480], ["nuzzle", 480], ["heart", 2800], ["up", 1000, null, "inout", 0.25]],
@@ -7923,7 +8146,11 @@
                       ["preen1", 240, null, "inout", 0.05], ["preen2", 240, null, "inout", 0.05], ["preen1", 240, null, "inout", 0.05], ["up", 650, null, "back", 0.25], ["up", 400]);
       ACTS.sing.push(["singA", 380, "note", "back", 0.25], ["singA", 260], ["singB", 380], ["singA", 300, "note", "back", 0.25], ["singB", 420], ["up", 300]);
     }
-    for (q = 0; q < 12; q++) ACTS.shades.push(["bob1", 250, null, "inout", 0.3], ["bob2", 250, null, "inout", 0.3]);     // (cool now: bobbing to the music)
+    ACTS.sing.push(["singA", 420, "note", "back", 0.25], ["singA", 1100, "note"], ["up", 420], ["crouch", 520, null, "inout", 0.25], ["crouch", 420], ["up", 600, null, "back", 0.25]);   // (a long last note, and a bow)
+    for (q = 0; q < 16; q++) {                                        // (cool now: bobbing to the music...
+      ACTS.shades.push(["bob1", 250, null, "inout", 0.3], ["bob2", 250, null, "inout", 0.3]);
+      if (q === 7) ACTS.shades.push(["lookR", 380, null, "inout", 0.25], ["lookR", 750], ["lookL", 450, null, "inout", 0.25], ["lookL", 750]);   // ...and letting everyone see them)
+    }
     for (q = 0; q < 4; q++) ACTS.cheer.push(["bob1", 220, null, "inout", 0.3], ["bob2", 220, null, "inout", 0.3]);
     ACTS.cheer.push(["up", 400]);
     for (var w = 0; w < 30; w++) {
@@ -7944,7 +8171,7 @@
         st = svg._neck = { a: RIG.P.up.a.slice(), s: RIG.P.up.s, lean: 0, jd: 0, jr: 0, tt: 0, at: UP.at, raf: 0, ch: null, pop: 0,
           net: hg.querySelector(".fl-net"), rim: hg.querySelector(".fl-rim"), tip: hg.querySelector(".fl-tip"),
           eye: hg.querySelector(".fl-eyeat"), fish: hg.querySelector(".fl-fish"), lean_g: svg.querySelector(".fl-lean"), chest: svg.querySelector(".fl-chest"),
-          shades: hg.querySelector(".fl-shades") };
+          shades: hg.querySelector(".fl-shades"), hatat: svg.querySelector(".fl-hatat") };
       }
       if (st.raf) cancelAnimationFrame(st.raf);
       st.raf = 0;
@@ -7976,6 +8203,7 @@
         var d = neckDraw(st.ch ? bandOf(st.ch, st.tt) : neckShape(st.a, st.s, st.jd, st.jr, st.tt));
         st.net.setAttribute("d", d.lines); st.rim.setAttribute("d", d.rim); st.tip.setAttribute("d", d.tip);
         st.eye.setAttribute("transform", "translate(" + f1(d.eye[0] - EYE_UP[0]) + " " + f1(d.eye[1] - EYE_UP[1]) + ")");
+        if (st.hatat) st.hatat.setAttribute("transform", hatTurn(d));
         st.fish.setAttribute("transform", fishAt(d.at));
         st.at = d.at;
         if (st.shades) {        // worn on the eye, turning with the head; or held crosswise in the beak
@@ -8294,8 +8522,8 @@
       var vw = window.innerWidth, vh = window.innerHeight;
       var fromLeft = avoid != null ? avoid > 0.5 : Math.random() < 0.5, dir = fromLeft ? 1 : -1;
       var sx = fromLeft ? -FW : vw + FW, sy = vh * (0.06 + Math.random() * 0.28), ex = fromLeft ? vw + FW : -FW, ey = -FH - vh * 0.08;
-      var act = activity(), stay = LINGER + (act === "is-fishing" ? 7400 : act === "is-sleeping" ? 9000 : act === "is-preening" ? 8200 :
-                                             act === "is-shades" ? 8000 : 6000 + Math.random() * 3000);
+      var act = activity(), stay = LINGER + (act === "is-fishing" ? 12800 : act === "is-sleeping" ? 13000 : act === "is-preening" ? 11500 :
+                                             act === "is-shades" ? 11500 : act === "is-singing" ? 11200 : act === "is-dancing" ? 9000 + Math.random() * 3000 : 7000 + Math.random() * 3000);
       var talk = (act === "" || act === "is-dancing" || act === "is-shades") && Math.random() < 0.5;
       if (v.greet) { talk = true; if (act === "is-sleeping" || act === "is-fishing" || act === "is-preening") act = ""; }
       var from = null;
@@ -8430,8 +8658,36 @@
       var b = body(v);
       return { x: b.left + b.width * (v.el.getAttribute("data-left") === "1" ? 0.28 : 0.72), y: b.top + b.height * 0.15 };
     }
-    // the bubble grows from its point, stays clear of the bird as it moves (a dotted line
-    // leads back to the beak), and shrinks back into the point
+    // What a bird takes up on the screen: its drawing's own box, and whatever reaches out of
+    // it (the head, a hat, a wing, a fish in its beak)
+    function room(v) {
+      var stand = has(v, "is-standing"), svg = v.el.querySelector(stand ? ".fl-pose--stand .fl" : ".fl-pose--fly .fl"), b = body(v);
+      var u = { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+      if (!svg) return u;
+      var parts = stand ? ".fl-headgroup > g:first-of-type, .fl-body, .fl-hatat" + (svg.classList.contains("has-fish") ? ", .fl-fish" : "") + (has(v, "is-dancing") ? ", .fl-wingup" : "")
+                        : ".fl-flybody, .fl-wing--near";
+      Array.prototype.forEach.call(svg.querySelectorAll(parts), function (p) {
+        var r = p.getBoundingClientRect();
+        if (!r.width && !r.height) return;
+        u.left = Math.min(u.left, r.left); u.top = Math.min(u.top, r.top); u.right = Math.max(u.right, r.right); u.bottom = Math.max(u.bottom, r.bottom);
+      });
+      return u;
+    }
+    // how far in from each edge of the screen a notch or a rounded corner reaches
+    function notches() {
+      var e = document.createElement("div"), o = { top: 0, right: 0, bottom: 0, left: 0 };
+      e.style.cssText = "position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)";
+      layer.appendChild(e);
+      var c = getComputedStyle(e);
+      for (var k in o) o[k] = parseFloat(c.getPropertyValue("padding-" + k)) || 0;
+      e.remove();
+      return o;
+    }
+    // The bubble grows from its point, and shrinks back into it. It's never over a bird, nor
+    // under one, and always whole on the screen: in front of its bird, else above it, else
+    // behind it, else the same again with the words on more lines. It keeps its place until
+    // a bird comes too near; with no place left it's away until there is one, and it's gone
+    // before its bird takes off. The dots from its point stop short of the bird.
     function say(v, text, ms) {
       if (!text || v.done) return;
       var bub = document.createElement("div"), words = document.createElement("span");
@@ -8442,41 +8698,70 @@
       bub.appendChild(words);
       layer.appendChild(bub);
       v.bubble = bub;
-      var bw = bub.offsetWidth, bh = bub.offsetHeight, was = "";   // (its size stays put while it's up)
+      var EDGE = 8, GAP = 20, NEAR = 10, n = notches(), was = "", cur = null, env = null, beakY = null, last = performance.now(), ending = false;
+      // its shapes, the first it has room for: as it is, then narrower and on more lines
+      var shapes = [{ w: 0 }, { w: 132 }, { w: 96 }].map(function (s) {
+        if (s.w) { bub.classList.add("is-wrapped"); bub.style.maxWidth = s.w + "px"; }
+        return { w: s.w, bw: Math.ceil(bub.offsetWidth), bh: bub.offsetHeight };
+      });
+      function shape(i) { bub.classList.toggle("is-wrapped", i > 0); bub.style.maxWidth = i ? shapes[i].w + "px" : ""; }
+      shape(0);
+      function hits(a, b, m) { return a.x < b.right + m && a.x + a.bw > b.left - m && a.y < b.bottom + m && a.y + a.bh > b.top - m; }
+      // the place on one side of the bird, or null when it doesn't fit there
+      function at(side, i, B, p, others, m) {
+        var sh = shapes[i], bw = sh.bw, bh = sh.bh, vw = window.innerWidth, vh = window.innerHeight;
+        var L = EDGE + n.left, R = vw - EDGE - n.right, T = EDGE + n.top, D = vh - EDGE - n.bottom, o = { i: i, side: side, bw: bw, bh: bh };
+        if (side === "b") { o.x = Math.max(L, Math.min(R - bw, p.x - bw / 2)); o.y = B.top - bh - GAP; }
+        else { o.x = side === "l" ? B.right + GAP : B.left - GAP - bw; o.y = Math.max(T, Math.min(D - bh, p.y - bh / 2)); }
+        if (o.x < L || o.x + bw > R || o.y < T || o.y + bh > D) return null;
+        for (var j = 0; j < others.length; j++) if (hits(o, others[j], m)) return null;
+        return o;
+      }
       function pos() {
         if (v.done || !bub.isConnected) return;
-        // Never over a bird: in front of the beak past the whole bird, else above the whole
-        // bird, else behind it. A dotted line runs from the bubble's point back to the beak.
-        var p = beakAt(v), b = body(v);
-        var vw = window.innerWidth, vh = window.innerHeight, g = 12, x, y, side;
-        var facesLeft = v.el.getAttribute("data-left") === "1";
-        var ahead = facesLeft ? Math.min(p.x, b.left) - g - bw : Math.max(p.x, b.right) + g;
-        var midY = Math.max(8, Math.min(vh - bh - 8, p.y - bh / 2));
-        if (ahead >= 8 && ahead + bw <= vw - 8) { x = ahead; y = midY; side = facesLeft ? "r" : "l"; }
-        else if (b.top - bh - g >= 8) { x = Math.max(8, Math.min(vw - bw - 8, p.x - bw / 2)); y = b.top - bh - g; side = "b"; }
-        else {
-          x = facesLeft ? Math.max(p.x, b.right) + g : Math.min(p.x, b.left) - g - bw;
-          x = Math.max(8, Math.min(vw - bw - 8, x)); y = midY; side = facesLeft ? "l" : "r";
-        }
-        var tx, ty, stalk;
-        if (side === "b") { tx = Math.max(11, Math.min(bw - 11, p.x - x)); ty = bh; stalk = p.y - (y + bh) - 6; }
-        else { ty = Math.max(9, Math.min(bh - 9, p.y - y)); tx = side === "l" ? 0 : bw; stalk = side === "l" ? x - p.x - 6 : p.x - (x + bw) - 6; }
-        var X = x.toFixed(0), Y = y.toFixed(0), TX = tx.toFixed(0), TY = ty.toFixed(0), ST = Math.max(0, stalk).toFixed(0);
-        var now = side + X + "," + Y + "," + TX + "," + TY + "," + ST;
-        if (now !== was) {                 // (a bird standing still costs the page nothing)
-          was = now;
-          bub.setAttribute("data-tail", side);
-          bub.style.setProperty("--tail-x", TX + "px");
-          bub.style.setProperty("--tail-y", TY + "px");
-          bub.style.setProperty("--stalk", ST + "px");
-          bub.style.transformOrigin = TX + "px " + TY + "px";
-          bub.style.left = X + "px"; bub.style.top = Y + "px";   // (not a transform: the pop-in scale would carry it off)
-        }
         requestAnimationFrame(pos);
+        if (!ending && (!has(v, "is-standing") || has(v, "is-crouching"))) { ending = true; bub.classList.remove("is-in"); }    // (off it goes)
+        var t = performance.now(), dt = Math.min(80, Math.max(1, t - last)), now = room(v), bk = beakAt(v), facesLeft = v.el.getAttribute("data-left") === "1";
+        last = t;
+        // (the room it needs grows at once as it moves, and shrinks back slowly: the bubble
+        // doesn't jiggle along with every nod)
+        if (!env) env = now;
+        else {
+          var k = 1 - Math.exp(-dt / 1600);
+          env = { left: now.left < env.left ? now.left : env.left + (now.left - env.left) * k, top: now.top < env.top ? now.top : env.top + (now.top - env.top) * k,
+                  right: now.right > env.right ? now.right : env.right + (now.right - env.right) * k, bottom: now.bottom > env.bottom ? now.bottom : env.bottom + (now.bottom - env.bottom) * k };
+        }
+        beakY = beakY == null ? bk.y : beakY + (bk.y - beakY) * (1 - Math.exp(-dt / 350));
+        var p = { x: bk.x, y: beakY }, others = out.filter(function (o) { return o !== v && !o.done; }).map(room);
+        var o = cur && at(cur.side, cur.i, env, p, others, NEAR);
+        if (!o && !ending) {
+          var ahead = facesLeft ? "r" : "l", behind = facesLeft ? "l" : "r";
+          for (var i = 0; i < shapes.length && !o; i++) o = at(ahead, i, env, p, others, NEAR + 14) || at("b", i, env, p, others, NEAR + 14) || at(behind, i, env, p, others, NEAR + 14);
+        }
+        if (!o || !cur || o.side !== cur.side || o.i !== cur.i) {
+          // (gone from where it was at once; then it grows again in its new place)
+          bub.classList.add("is-off"); bub.classList.remove("is-in");
+          cur = o;
+          if (!o) { was = ""; return; }
+          shape(o.i);
+          if (!ending) requestAnimationFrame(function () { bub.classList.remove("is-off"); void bub.offsetWidth; if (!ending) bub.classList.add("is-in"); });
+        }
+        var tx, ty;
+        if (o.side === "b") { tx = Math.max(13, Math.min(o.bw - 13, p.x - o.x)); ty = o.bh; }
+        else { ty = Math.max(10, Math.min(o.bh - 10, p.y - o.y)); tx = o.side === "l" ? 0 : o.bw; }
+        var X = o.x.toFixed(0), Y = o.y.toFixed(0), TX = tx.toFixed(0), TY = ty.toFixed(0), key = o.side + X + "," + Y + "," + TX + "," + TY;
+        if (key === was) return;           // (a bird standing still costs the page nothing)
+        was = key;
+        bub.setAttribute("data-tail", o.side);
+        bub.style.setProperty("--tail-x", TX + "px");
+        bub.style.setProperty("--tail-y", TY + "px");
+        bub.style.setProperty("--stalk", (GAP - 8) + "px");
+        bub.style.transformOrigin = TX + "px " + TY + "px";
+        bub.style.left = X + "px"; bub.style.top = Y + "px";   // (not a transform: the pop-in scale would carry it off)
       }
+      bub.classList.add("is-off");
       pos();
-      requestAnimationFrame(function () { requestAnimationFrame(function () { bub.classList.add("is-in"); }); });
-      setTimeout(function () { bub.classList.remove("is-in"); setTimeout(function () { bub.remove(); }, 420); }, ms || 4800);
+      setTimeout(function () { ending = true; bub.classList.remove("is-in"); setTimeout(function () { bub.remove(); }, 420); }, ms || 4800);
     }
 
     // Little things that come off a bird: a note it sings, a feather it lets go, the glint
@@ -8826,9 +9111,11 @@
       el.innerHTML = '<img src="icons/flamingo.svg" alt="" draggable="false">';
       wave.appendChild(el);
       floatie = el;
+      el._poke = null;
       // mostly right to left, the way the float's flamingo faces
       var t0 = performance.now(), dur = 22000 + Math.random() * 8000, ltr = Math.random() < 0.3;
-      function frame(t) {
+      function frame() {
+        var t = performance.now();
         if (!el.isConnected) { floatie = null; return; }
         var k = (t - t0) / dur, W = wave.clientWidth, w = el.offsetWidth || 40;
         if (k >= 1 || document.hidden) { el.remove(); floatie = null; floatLater(); return; }   // (stopped: it floats on out)
@@ -8853,12 +9140,54 @@
           var mask = "linear-gradient(to right," + stops.join(",") + ")";
           el.style.webkitMaskImage = mask; el.style.maskImage = mask;
         }
-        var bob = Math.sin(t / 620) * 2.2 + Math.sin(t / 1370) * 1.3, tilt = Math.sin(t / 900) * 5 + Math.sin(t / 2300) * 2;
-        el.style.transform = "translate(" + x.toFixed(1) + "px," + bob.toFixed(1) + "px) rotate(" + tilt.toFixed(1) + "deg)" + (ltr ? " scaleX(-1)" : "");
+        // (it bobs and tips within the window's height, whatever that is: never cut off)
+        var H = wave.clientHeight, amp = Math.min(1, H / 54);
+        var bob = (Math.sin(t / 620) * 2 + Math.sin(t / 1370) * 1.2) * amp, tilt = Math.sin(t / 900) * 5 + Math.sin(t / 2300) * 2;
+        // poked: pushed down into the water, then it pops up and rocks until it's calm again
+        var sy = 1, sx = 1;
+        if (el._poke) {
+          var s = (t - el._poke.at) / 1000, d = s < 0.16 ? Math.sin(s / 0.16 * Math.PI / 2) : Math.exp(-2.3 * (s - 0.16)) * Math.cos(8.5 * (s - 0.16));
+          if (s > 2.6) el._poke = null;
+          else {
+            bob = bob * (1 - Math.min(1, Math.abs(d))) + (d > 0 ? d * H * 0.13 : d * H * 0.07);
+            sy = 1 - 0.4 * Math.max(0, d); sx = 1 + 0.14 * Math.max(0, d);
+            tilt += el._poke.side * Math.exp(-1.7 * s) * Math.sin(8.5 * s) * 9;
+          }
+        }
+        el.style.transform = "translate(" + x.toFixed(1) + "px," + bob.toFixed(1) + "px) rotate(" + tilt.toFixed(1) + "deg) scale(" + (ltr ? -sx : sx).toFixed(3) + "," + sy.toFixed(3) + ")";
         requestAnimationFrame(frame);
       }
       requestAnimationFrame(frame);
     }
+    // a tap on it pokes it into the water: a splash and rings where it went under (the bars are
+    // drawn over it, so the window takes the tap and looks whether it was on the flamingo)
+    (function () {
+      var wave = document.querySelector(".face--front .wave");
+      if (!wave) return;
+      wave.addEventListener("pointerdown", function (e) {
+        var el = floatie;
+        if (!el || !el.isConnected) return;
+        var b = el.getBoundingClientRect(), w = wave.getBoundingClientRect(), slack = 8;   // (it's small: a finger may land beside it)
+        if (e.clientX < b.left - slack || e.clientX > b.right + slack) return;
+        var t = performance.now();
+        if (el._poke && t - el._poke.at < 260) return;
+        el._poke = { at: t, side: e.clientX < b.left + b.width / 2 ? 1 : -1 };
+        var k = wave.offsetWidth ? w.width / wave.offsetWidth : 1;      // (the card may be drawn scaled)
+        var fx = document.createElement("div");
+        fx.className = "wave-splash"; fx.setAttribute("aria-hidden", "true");
+        fx.style.left = ((b.left + b.width / 2 - w.left) / k).toFixed(1) + "px";
+        for (var i = 0; i < 7; i++) {
+          var p = document.createElement("i");
+          p.style.setProperty("--dx", ((i - 3) * 6 + (Math.random() * 4 - 2)).toFixed(1) + "px");
+          p.style.setProperty("--dy", (-(0.34 + Math.random() * 0.2) * wave.clientHeight).toFixed(1) + "px");
+          p.style.animationDelay = (Math.random() * 60).toFixed(0) + "ms";
+          fx.appendChild(p);
+        }
+        fx.appendChild(document.createElement("b")); fx.appendChild(document.createElement("b"));
+        wave.appendChild(fx);
+        setTimeout(function () { fx.remove(); }, 1300);
+      }, { passive: true });
+    })();
     engine.on("state", function (st) { if (st === "live" && !floatTimer && !perf.reducedMotion) floatLater(15000 + Math.random() * 25000); });
 
     /* ---- the catch window: the flamingo looks at you; you type; the note rolls up into

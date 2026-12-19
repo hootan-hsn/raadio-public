@@ -43,6 +43,39 @@ def test_a_cut_jumps_everyone_and_the_station_runs_ahead_again():
     assert abs(bc.due_of(early) - before) < 0.01             # what's heard before the cut: as it was
 
 
+def test_a_skip_names_the_new_song_at_the_cut_wherever_it_starts():
+    """The cut's landing point is sent to players in whole milliseconds, and songs start on any
+    sample (every 0.02 ms): rounded up, it lay just after the new song's first moment, whose name then
+    came up to 25 s late (or, with the song written already, not at all)."""
+    for written in (False, True):
+        for extra in range(0, 48, 5):                         # (samples past a whole millisecond)
+            bc = station(ahead=0.0)
+            bc.sent = (100 * rc.SAMPLE_RATE + extra) * rc.FRAME
+            rc.broadcaster = bc
+            rc._timeline.clear()
+            try:
+                rc.set_now_playing("a", "Song A", "", show=False)
+                time.sleep(0.01)
+                rc.heard_tick()
+                assert rc.current_track_id == "a"
+                bc.sent += 20 * SEC
+                at = time.time() + 0.05
+                if written:                                   # (song B lined up: everyone jumps to it)
+                    rc.set_now_playing("b", "Song B", "", show=False)
+                    k = rc.station_cut(at, rc.heard_next()["s"])
+                else:                                         # (song A stops here, and B comes next)
+                    k = rc.station_cut(at, bc.pos())
+                    rc.set_now_playing("b", "Song B", "", show=False)
+                assert k["shift"] > 15 and abs(k["to"] - bc.pos()) < 0.0011
+                time.sleep(0.07)
+                rc.heard_tick()
+                assert rc.current_track_id == "b", (written, extra)
+                assert abs(rc.current_track_started - at) < 0.02
+            finally:
+                rc.broadcaster = None
+                rc._timeline.clear()
+
+
 def test_no_cut_when_nothing_is_ahead():
     bc = station(ahead=1.0)
     assert bc.cut(time.time() + 1.5) is None
