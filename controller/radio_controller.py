@@ -683,7 +683,9 @@ class Broadcaster:
         if c is None:
             return None
         frm = round(at - c, 3)                   # (heard at `at`: no later cut can come before it)
-        to = round(self.pos() if to is None else to, 3)
+        # (rounded down: rounded up, it lay a hair after the new song's first sample, so that song
+        # counted as heard before the cut, and its name came up to SYNC_LEAD late, or never)
+        to = math.floor((self.pos() if to is None else to) * 1000) / 1000
         shift = round(to - frm, 3)
         if shift < 0.05:
             return None
