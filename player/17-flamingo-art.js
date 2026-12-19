@@ -258,6 +258,9 @@
     var ACTS = {
       // (it eyes the water, dips and comes up with nothing, looks about, goes down again and has
       // one, shows it off to both sides, and swallows it)
+      plant: [["up", 250], ["reach", 900, null, "inout", 0.3], ["feed", 500, null, "out", 0.3], ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1],
+              ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1], ["dab", 380, null, "inout", 0.1], ["reach", 500, null, "inout", 0.1],
+              ["up", 800, null, "back", 0.25], ["up", 600]],      // (the sabzeh set in the ground, the soil pressed down round it)
       fish: [["up", 250], ["peer", 650, null, "inout", 0.25], ["peer", 400], ["reach", 800, null, "inout", 0.3], ["feed", 650, null, "out", 0.3], ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1],
              ["reach", 520, null, "inout", -0.2], ["up", 680, null, "back", 0.25], ["lookL", 380], ["lookL", 320], ["peer", 520, null, "inout", 0.25], ["peer", 350],
              ["reach", 650, null, "inout", 0.3], ["feed", 550, null, "out", 0.3], ["dab", 340, null, "inout", 0.1], ["feed", 340, null, "inout", 0.1],

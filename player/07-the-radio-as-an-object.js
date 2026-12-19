@@ -198,13 +198,14 @@
 
   /* ---------------- The radio fits the screen, and the page never scrolls ----------------
      Measures the radio side as it naturally lays out. If it's taller than the space on
-     screen (short phones, browser bars), it takes the next more compact step (fit-1 .. 3,
-     styles: "The radio never scrolls") until it fits; then the page is locked so it
-     can't be dragged up and down. Rechecked when the screen size changes. */
+     screen (short phones, browser bars), the empty room above and below it gives way first, as
+     far as needed; then it takes the next more compact step (fit-1 .. 4, styles: "The radio
+     never scrolls") until it fits; then the page is locked so it can't be dragged up and down.
+     Rechecked when the screen size changes. */
   (function fitRadio() {
     var de = document.documentElement, front = document.querySelector(".face--front"), stage = document.querySelector(".stage");
     if (!front || !stage) return;
-    var LEVELS = ["fit-1", "fit-2", "fit-3"], timer = 0;
+    var LEVELS = ["fit-1", "fit-2", "fit-3", "fit-4"], GAP = 38, GAP_MIN = 12, timer = 0;
     function natural() {
       var was = front.style.minHeight;
       front.style.minHeight = "0px";
@@ -218,8 +219,11 @@
       return vh - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - 6;   // a little room for the float
     }
     function fit() {
+      function gap(px) { stage.style.setProperty("--gap", px + "px"); }
       LEVELS.forEach(function (c) { de.classList.remove(c); });
-      var level = 0, ok = natural() <= room();
+      gap(GAP);
+      var level = 0, over = natural() - room(), ok = over <= 0;
+      if (!ok) { gap(Math.max(GAP_MIN, Math.floor(GAP - over / 2))); ok = natural() <= room(); }
       while (!ok && level < LEVELS.length) {
         de.classList.add(LEVELS[level++]);
         ok = natural() <= room();

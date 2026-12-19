@@ -1378,8 +1378,6 @@ body.lite .studio, body.lite .flow { box-shadow: var(--edge); }
 
 /* Short portrait screens */
 @media (max-height: 640px) and (orientation: portrait) {
-  .face--front { min-height: calc(100dvh - 32px); }
-  .stage { padding-top: 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
   .brand { margin-bottom: 12px; }
   .plate { min-height: 170px; }
   .song-card { padding: 0 8px; margin-bottom: 10px; }
@@ -1492,10 +1490,12 @@ body.lite .k-shine { animation: none; }
    The card fills the visible height (browser bars included) and never goes past it. */
 /* the radio sits in the middle of the screen; when a flamingo skywrites across the top,
    it floats down out of the way for a while and comes back (body.is-skywriting) */
-.stage { padding-top: calc(38px + env(safe-area-inset-top)); padding-bottom: calc(38px + env(safe-area-inset-bottom)); }
+/* (--gap: the room left above and below it; on a short screen fitRadio makes it smaller, down
+   to 12px, before anything on the radio gets more compact) */
+.stage { --gap: 38px; padding-top: calc(var(--gap) + env(safe-area-inset-top)); padding-bottom: calc(var(--gap) + env(safe-area-inset-bottom)); }
 /* (the glide itself is animated from the script, only while it happens: a transition left
    on the card all the time made some browsers redraw the page endlessly) */
-.face--front { min-height: min(660px, calc(100dvh - 76px - env(safe-area-inset-top) - env(safe-area-inset-bottom))); }
+.face--front { min-height: min(660px, calc(100dvh - 2 * var(--gap) - env(safe-area-inset-top) - env(safe-area-inset-bottom))); }
 .face--front.deck { padding: 20px 20px 14px; }
 .face--front .brand { margin-bottom: 14px; }
 
@@ -2099,9 +2099,10 @@ body.lite .guide-icon .icon { filter: none; }
 .guide-icon:focus-visible { box-shadow: 0 0 0 2px var(--gold); }
 
 /* ---------- The radio never scrolls (script: fitRadio) ----------
-   Short screens get the radio a step more compact (fit-1 .. fit-3) until it fits, and
-   then the page itself is locked so it can't be dragged around. (The studio side scrolls
-   inside its own card.) Only a screen too small even for fit-3 is left to scroll. */
+   On a short screen the room above and below the radio goes first, then the radio gets a step
+   more compact (fit-1 .. fit-3) until it fits; the display loses "Coming up" only when all that
+   isn't enough (fit-4). Then the page itself is locked so it can't be dragged around. (The studio
+   side scrolls inside its own card.) Only a screen too small even for fit-4 is left to scroll. */
 html.no-scroll, html.no-scroll body { overflow: hidden; overscroll-behavior: none; }
 html.no-scroll .stage { overflow: hidden; }
 html.fit-1 .face--front.deck { padding: 14px 14px 10px; }
@@ -2116,10 +2117,10 @@ html.fit-2 .song-name { font-size: 1.25rem; }
 html.fit-2 .neu-btn--hero { width: 64px; height: 64px; border-radius: 50%; }
 html.fit-2 .neu-btn--round, html.fit-2 .neu-btn--small { width: 46px; height: 46px; border-radius: 14px; }
 html.fit-2 .wave { height: 34px; margin-bottom: 8px; }
-html.fit-3 .plate-news { display: none; }
 html.fit-3 .face--front .brand { margin-bottom: 6px; }
 html.fit-3 .nameplate { max-width: 230px; }
 html.fit-3 .song-card { margin-bottom: 4px; }
+html.fit-4 .plate-news { display: none; }
 
 /* ---------- Station display: an old computer terminal's lettering ----------
    VT323 (after the DEC VT320 terminal) for everything on the display. It's drawn smaller
@@ -2588,7 +2589,7 @@ body.is-skywriting .face--front::after { opacity: 1; }
 .plate.is-chat .plate-scale { display: none; }
 .plate.is-chat .plate-status { display: none; }
 .plate.is-chat .plate-news { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; margin-top: 10px; }
-html.fit-3 .plate-news.is-chat { display: flex; }
+html.fit-4 .plate-news.is-chat { display: flex; }
 .plate-news.is-chat .plate-label { color: var(--live); }
 .plate-news.is-chat .plate-label::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%;
   background: var(--flamingo); vertical-align: 1px; animation: blink 1.6s steps(2, jump-none) infinite; }
@@ -2801,6 +2802,13 @@ html.fit-3 .plate-chat-list { height: 3.9em; }
 :root { --fl-black: #1d1a17; }
 body.dark-mode { --fl-black: #0e0c0b; }
 .fl-bird.is-black .fl { filter: drop-shadow(0 0 0.6px rgba(255, 246, 230, 0.55)); }   /* (a faint light edge, so it shows at night) */
+.fl-fx.fx-prop { pointer-events: none; transform-origin: 50% 90%; transform: rotate(var(--lean, 0deg)); transition: opacity 2.4s ease; }
+.fx-prop svg { width: 100%; height: 100%; overflow: visible; }
+.fx-prop.is-going { opacity: 0; }
+.fx-pomegranate { width: 13px; height: 13px; }
+.fx-pomegranate .pg-body { fill: #b8323a; stroke: #7d1f26; stroke-width: 0.7; }
+.fx-pomegranate .pg-crown { fill: #9c2a31; stroke: #7d1f26; stroke-width: 0.5; stroke-linejoin: round; }
+.fx-pomegranate .pg-shine { fill: none; stroke: rgba(255, 236, 225, 0.6); stroke-width: 1; stroke-linecap: round; }
 .fl-fx.fx-grass { width: 16px; height: 23px; pointer-events: none; transform-origin: 50% 0; animation: grass-sway 2.6s ease-in-out infinite alternate; }
 .fx-grass svg { width: 100%; height: 100%; overflow: visible; }
 .fx-grass path { fill: none; stroke: #6f9a46; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
