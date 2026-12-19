@@ -1,26 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- lastmod: only changed when a page's content really is (search engines stop trusting it
+     otherwise). No priority or changefreq: Google ignores them. -->
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
   <url>
     <loc>https://raadio.xyz/</loc>
-    <xhtml:link rel="alternate" hreflang="en" href="https://raadio.xyz/"/>
-    <xhtml:link rel="alternate" hreflang="fa" href="https://raadio.xyz/?lang=fa"/>
-    <changefreq>daily</changefreq>
-    <priority>1.0</priority>
+    <lastmod>2026-12-18</lastmod>
   </url>
   <url>
     <loc>https://raadio.xyz/guide/</loc>
+    <lastmod>2026-12-12</lastmod>
     <xhtml:link rel="alternate" hreflang="en" href="https://raadio.xyz/guide/"/>
     <xhtml:link rel="alternate" hreflang="fa" href="https://raadio.xyz/fa/guide/"/>
     <xhtml:link rel="alternate" hreflang="x-default" href="https://raadio.xyz/guide/"/>
-    <changefreq>monthly</changefreq>
-    <priority>0.8</priority>
   </url>
   <url>
     <loc>https://raadio.xyz/fa/guide/</loc>
+    <lastmod>2026-12-12</lastmod>
     <xhtml:link rel="alternate" hreflang="en" href="https://raadio.xyz/guide/"/>
     <xhtml:link rel="alternate" hreflang="fa" href="https://raadio.xyz/fa/guide/"/>
     <xhtml:link rel="alternate" hreflang="x-default" href="https://raadio.xyz/guide/"/>
-    <changefreq>monthly</changefreq>
-    <priority>0.8</priority>
   </url>
 </urlset>
