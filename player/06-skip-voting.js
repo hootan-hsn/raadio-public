@@ -58,6 +58,12 @@
     if (voting) return;
     if (Date.now() - lastSkipAt < SKIP_COOLDOWN_MS) { setStatus("Skipping…"); return; }
     if (!engine.isOn()) { setStatus("Press play to dislike"); return; }
+    // (liked a moment ago: the dislike only takes that back. No vote counts, and both keys come up)
+    if (likeKey.on()) {
+      voting = true;
+      likeKey.takeBack().then(function () { voting = false; });
+      return;
+    }
     if (voted) { setStatus("You disliked it — waiting for one more listener"); return; }
     voting = true;
     // answer the tap at once; the server's reply follows in a moment

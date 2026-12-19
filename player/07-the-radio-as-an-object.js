@@ -1,3 +1,108 @@
+  /* ---------------- The song's cover on the display ----------------
+     Now and then the display glitches, shows the cover for a couple of seconds and glitches
+     back. The glitch: copies of the display, cut into bands, jump sideways inside it (the panel
+     itself doesn't move, and nothing shows past its edges). Over the glass's rounded rim a
+     band is stretched outward, as the curve bends what's under it. */
+  var coverMoment = null;            // (the song's cover, just in, or null with a new song: see below)
+  (function coverOnDisplay() {
+    var plate = document.querySelector(".face--front .plate");
+    var glitching = false;
+    var RIM_STRETCH = 1.6;   // (how much the rim magnifies: ~8 px of display under ~12 px of curve)
+    // (halfway: called once in the middle of it, to change what's on the display behind the bands)
+    function glitch(strong, halfway) {
+      if (!plate || perf.reducedMotion || glitching || document.hidden) return false;
+      glitching = true;
+      var n = strong ? 7 : 5, bands = [], i;
+      // the rim's width: where the glass starts to curve (as the 3D glass draws it)
+      var radius = parseFloat(getComputedStyle(plate).borderTopLeftRadius) || 20, rim = Math.max(8, Math.min(radius * 0.6, 12));
+      function piece(side) {
+        var c = plate.cloneNode(true);
+        Array.prototype.forEach.call(c.querySelectorAll("[id]"), function (e) { e.removeAttribute("id"); });
+        Array.prototype.forEach.call(c.querySelectorAll("canvas.glass-gl, .plate-slice"), function (e) { e.remove(); });
+        c.removeAttribute("aria-label"); c.removeAttribute("role");
+        c.className = "plate";
+        // (a frame that shows one strip of the band: the flat face, or the rim on one side)
+        var f = document.createElement("div");
+        f.className = "plate-slice plate-slice--" + side;
+        f.setAttribute("aria-hidden", "true"); f.setAttribute("inert", "");
+        f.appendChild(c);
+        plate.appendChild(f);
+        return { side: side, frame: f, el: c };
+      }
+      for (i = 0; i < n; i++) bands.push([piece("face"), piece("left"), piece("right")]);
+      plate.classList.add("is-rgb");
+      var t0 = performance.now(), dur = strong ? 1300 : 750;
+      (function frame() {
+        var w = plate.clientWidth, h = plate.clientHeight;
+        bands.forEach(function (b) {
+          var gone = Math.random() < 0.2;
+          var top = Math.random() * 92, tall = 2 + Math.random() * (strong ? 30 : 20), far = strong ? 90 : 56;
+          var dx = (Math.random() - 0.5) * far, skew = (Math.random() - 0.5) * 24;
+          var bottom = Math.min(100, top + tall);
+          // (sideways, and slanted about the display's middle as before)
+          var moved = "translateX(" + dx.toFixed(1) + "px) translateY(" + (h / 2).toFixed(1) + "px) skewX(" + skew.toFixed(1) + "deg) translateY(" + (-h / 2).toFixed(1) + "px)";
+          b.forEach(function (p) {
+            p.frame.style.visibility = gone ? "hidden" : "";
+            if (gone) return;
+            var l = p.side === "right" ? w - rim : 0, r = p.side === "left" ? w - rim : 0, at = 0;
+            if (p.side === "face") { l = rim; r = rim; }
+            p.frame.style.clipPath = "inset(" + top.toFixed(1) + "% " + r.toFixed(1) + "px " + (100 - bottom).toFixed(1) + "% " + l.toFixed(1) + "px)";
+            // the rim: stretched outward from where the curve begins
+            if (p.side !== "face") at = p.side === "left" ? rim : w - rim;
+            p.el.style.transform = p.side === "face" ? moved
+              : "translateX(" + at.toFixed(1) + "px) scaleX(" + RIM_STRETCH + ") translateX(" + (-at).toFixed(1) + "px) " + moved;
+          });
+        });
+        if (halfway && performance.now() - t0 > dur / 2) { halfway(); halfway = null; }
+        // (the display itself stays put: only what's on it glitches, clipped to its edges)
+        if (performance.now() - t0 < dur) setTimeout(frame, 45 + Math.random() * 45);
+        else {
+          bands.forEach(function (b) { b.forEach(function (p) { p.frame.remove(); }); });
+          plate.classList.remove("is-rgb"); glitching = false;
+        }
+      })();
+      return true;
+    }
+
+    // Now and then, the song's own cover: the display glitches as if the line had dropped, the
+    // cover is there for a couple of seconds, and another glitch brings the display back. For
+    // about half the songs that have one, once, somewhere in the song's first minute or so.
+    // Not while the display is being read or written on (the live chat).
+    var COVER_CHANCE = 0.5, COVER_MS = 2600, coverEl = null, coverTimer = 0, coverNow = null;
+    function coverGone() { if (coverEl) coverEl.remove(); coverEl = null; }
+    function coverFits() {
+      return state === "live" && !flipped && !turning && !document.hidden && !coverEl &&
+        !document.querySelector("dialog[open]") && !plate.querySelector("#plate-chat:not([hidden])");
+    }
+    function showCover(c) {
+      if (!plate || !c || !c.art || !coverFits()) return false;
+      return glitch(true, function () {
+        if (coverNow !== c) return;
+        coverEl = document.createElement("div");
+        coverEl.className = "plate-cover";
+        coverEl.setAttribute("aria-hidden", "true");
+        ["plate-cover-back", ""].forEach(function (k) {
+          var im = new Image();
+          im.alt = ""; im.className = k; im.src = c.art;
+          coverEl.appendChild(im);
+        });
+        plate.insertBefore(coverEl, plate.querySelector(".plate-slice"));     // (the bands go over it)
+        coverTimer = setTimeout(function () { if (!glitch(true, coverGone)) coverGone(); }, COVER_MS);
+      });
+    }
+    coverMoment = function (c) {
+      clearTimeout(coverTimer);
+      coverNow = c;
+      if (!c) { coverGone(); return; }
+      if (Math.random() >= COVER_CHANCE) return;
+      var tries = 0;
+      (function later(ms) {
+        coverTimer = setTimeout(function () { if (!showCover(c) && ++tries < 6) later(10000); }, ms);
+      })(12000 + Math.random() * 50000);
+    };
+    window.raadioCover = function () { clearTimeout(coverTimer); return showCover(coverNow); };   // (to see it at once)
+  })();
+
   /* ---------------- Wear: dirt and scratches where this listener taps ----------------
      Every press wears the key a little. A press leaves a faint fingerprint exactly where
      the finger landed, which darkens in slowly over a few seconds; presses in the same spot

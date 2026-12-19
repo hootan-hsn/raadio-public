@@ -215,6 +215,7 @@ current_is_show = False        # a scheduled studio item is on air (can't be vot
 skip_votes = {}                # "ip|device" (or "user:name") -> (time of the vote, its weight)
 skip_who = []                  # who disliked the song being skipped (for rank.count_vote)
 song_likes = set()             # who gave the song on air a thumbs-up (one each per song)
+likes_made = {}                # who -> what their like changed, to take it back (see take_back_like)
 recent_aired = []              # the songs before this one, newest first: {title, artist, started}
 
 
@@ -984,12 +985,12 @@ async def votes_needed():
 def like_result(msg_id, who=None):
     """A like (each listener's counts once a day): net comes down by as much as a dislike
     puts it up, and enough recent likes (rank.STAR_LOVE, each fading over weeks) make the
-    song a star for two weeks."""
+    song a star for two weeks. Returns what it changed, for unlike (None: it didn't count)."""
     with db() as conn:
         row = conn.execute(f"SELECT {_STATE}, love, love_at FROM track_stats WHERE telegram_msg_id = ?",
                            (msg_id,)).fetchone()
         if not row or (who and not rank.count_vote(conn, msg_id, who, "like")):
-            return
+            return None
         likers = rank.likers(conn, msg_id)
         st = rank.step(_state(row), rank.LIKE, voters=rank.voters(conn, msg_id), likers=likers)
         love = love_of(row[6], row[7]) + 1
@@ -999,6 +1000,47 @@ def like_result(msg_id, who=None):
             st.update(rank=rank.STAR, star_until=time.time() + rank.STAR_DAYS * 86400, moved=st["rank"])
         _write_rank(conn, msg_id, st)
         conn.execute("UPDATE track_stats SET love = ?, love_at = ? WHERE telegram_msg_id = ?", (love, time.time(), msg_id))
+    return {"song": msg_id, "who": who, "at": st["at"], "before": _state(row), "after": st}
+
+
+def unlike(did):
+    """Take back a like (did: what like_result returned): its vote, its part of the net and of the
+    recent likes, and the tier it moved the song to, unless something else has moved it since."""
+    now = time.time()
+    with db() as conn:
+        row = conn.execute(f"SELECT {_STATE}, love, love_at FROM track_stats WHERE telegram_msg_id = ?",
+                           (did["song"],)).fetchone()
+        if not row:
+            return
+        if did["who"]:
+            rank.drop_vote(conn, did["song"], did["who"], "like", did["at"])
+        conn.execute("UPDATE track_stats SET love = ?, love_at = ? WHERE telegram_msg_id = ?",
+                     (max(0.0, love_of(row[6], row[7], now) - 1), now, did["song"]))
+        st, before, after = _state(row), did["before"], did["after"]
+        if st["rank"] != after["rank"]:
+            return
+        net = rank.fade(st["net"], st["at"], now) + rank.fade(before["net"], before["at"], did["at"]) - after["net"]
+        _write_rank(conn, did["song"], {
+            "rank": before["rank"], "net": net, "plays": rank.fade(st["plays"], st["at"], now), "at": now,
+            "star_until": before["star_until"], "hold_until": before["hold_until"],
+            "moved": after["rank"] if after["rank"] != before["rank"] else None})
+
+
+async def take_back_like(who, client_ip):
+    """A dislike from someone who has just liked this song: the like goes, and no dislike is
+    counted. A skip vote the like had taken back from someone else waits again."""
+    song_likes.discard(who)
+    made = likes_made.pop(who, None)
+    if made:
+        for k, (ts, w) in made["votes"].items():
+            if k != who and k not in skip_votes and k not in song_likes and time.time() - ts <= VOTE_WINDOW:
+                skip_votes[k] = (ts, w)
+        if made["did"]:
+            await asyncio.to_thread(unlike, made["did"])
+        AUDIENCE.take_back("like", made["song"], client_ip)
+    np_bump()
+    print("A like taken back")
+    return {"status": "undone", "skipped": False, "undone": True, "message": "Like taken back. No vote counted."}
 
 
 async def register_like(request: Request):
@@ -1019,15 +1061,15 @@ async def register_like(request: Request):
     if sum(1 for k in song_likes if k.split("|", 1)[0] == client_ip) >= VOTES_PER_IP:
         return {"status": "ignored", "liked": False, "message": "Enough likes from your network already."}
     song_likes.add(who)
-    rescued = False
-    if who in skip_votes:              # changed their mind: their own skip vote goes
-        del skip_votes[who]
-        rescued = True
-    elif skip_votes:                   # otherwise the newest vote against it
-        del skip_votes[max(skip_votes, key=lambda k: skip_votes[k][0])]
-        rescued = True
-    await asyncio.to_thread(like_result, current_track_id, who)
-    AUDIENCE.event("like", current_track_id, client_ip)
+    votes = {}                         # changed their mind: their own skip vote goes
+    if skip_votes:                     # otherwise the newest vote against it
+        k = who if who in skip_votes else max(skip_votes, key=lambda k: skip_votes[k][0])
+        votes[k] = skip_votes.pop(k)
+    rescued = bool(votes)
+    song = current_track_id
+    made = likes_made[who] = {"song": song, "votes": votes, "did": None}
+    made["did"] = await asyncio.to_thread(like_result, song, who)
+    AUDIENCE.event("like", song, client_ip)
     np_bump()
     # (no addresses in the log: a leaked log mustn't say who listens, from Iran above all)
     print("Thumbs-up" + (" (took back a skip vote)" if rescued else ""))
@@ -1058,6 +1100,12 @@ async def register_skip_vote(request: Request):
                 "message": "Studio shows can't be skipped."}
     if heard_ended(request):
         return {"status": "ignored", "skipped": False, "message": "That song has just ended."}
+    # liked a moment ago, and now disliked: neither counts. (undo=1: the player knows of a like
+    # this controller may not, from before a restart or another network: still no dislike)
+    device = request.query_params.get("d", "")
+    liker = f"{get_client_ip(request)}|{device if re.fullmatch(r'[a-z0-9]{8,32}', device) else '-'}"
+    if liker in song_likes or request.query_params.get("undo") == "1":
+        return await take_back_like(liker, get_client_ip(request))
 
     now = time.time()
     for key, (ts, _w) in list(skip_votes.items()):
@@ -2010,6 +2058,7 @@ def _apply_item(it, due):
                                 "started": current_track_started, "show": current_is_show})
         del recent_aired[5:]
     song_likes.clear()
+    likes_made.clear()
     current_wave_key = wave_key
     current_track_id = track_id
     current_track_title = title

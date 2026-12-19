@@ -1,13 +1,15 @@
   /* ---------------- Like (the thumbs-up key) ----------------
      The reverse of a dislike: it takes back one vote waiting to skip the song, and makes
-     the song come round more often (see rank.py). A listener's like counts once a day. */
+     the song come round more often (see rank.py). A listener's like counts once a day. The
+     dislike key takes a like back the same way: then neither counts (see voteSkip). */
   var likeKey = (function () {
-    var btn = $("save-btn"), track = null, busy = false, likedId = null;
+    var btn = $("save-btn"), track = null, busy = false, likedId = null, sending = null;
+    function look(on) { btn.classList.toggle("is-liked", on); btn.setAttribute("aria-pressed", on ? "true" : "false"); }
     function update(d) {
       var ok = d && typeof d.id === "number" && !d.show;
       if (ok && (!track || track.id !== d.id)) {
         track = { id: d.id, title: d.title || "" };
-        if (likedId !== d.id) { btn.setAttribute("aria-pressed", "false"); btn.classList.remove("is-liked"); }
+        if (likedId !== d.id) look(false);
       }
       btn.hidden = !ok;
     }
@@ -17,21 +19,44 @@
       if (likedId === track.id) { setStatus("You liked this one"); return; }
       var t = track;
       busy = true;
-      btn.classList.add("is-busy", "is-liked");
-      btn.setAttribute("aria-pressed", "true");
-      postJSON(hosts.current() + CONFIG.SKIP_PATH + "?up=1&d=" + encodeURIComponent(deviceId()) + heardParam(), 4000).then(function (data) {
+      btn.classList.add("is-busy");
+      look(true);
+      sending = postJSON(hosts.current() + CONFIG.SKIP_PATH + "?up=1&d=" + encodeURIComponent(deviceId()) + heardParam(), 4000).then(function (data) {
         setStatus(data.message || "Liked");
         if (data.liked) {
           likedId = t.id;
+          resetVote();                             // (a dislike of mine is taken back: its key comes up)
           log.add("ok", data.rescued ? "Thumbs-up: took back a dislike" : "Thumbs-up");
           nowPlaying.poll();                       // (the vote count may have gone down)
-        } else { btn.classList.remove("is-liked"); btn.setAttribute("aria-pressed", "false"); }
+        } else look(false);
       }).catch(function () {
-        btn.classList.remove("is-liked"); btn.setAttribute("aria-pressed", "false");
+        look(false);
         setStatus(navigator.onLine ? "Couldn't send the like" : "You're offline");
       }).then(function () { busy = false; btn.classList.remove("is-busy"); });
     });
-    return { update: update };
+    // the dislike key after a like: the like goes, and no dislike is sent in its place
+    function takeBack() {
+      return (busy ? sending : Promise.resolve()).then(function () {
+        var t = track;
+        if (!t || likedId !== t.id) return;        // (the like didn't go through: nothing to take back)
+        busy = true;
+        look(false);
+        ui.skipBtn.classList.add("is-busy");
+        return postJSON(hosts.current() + CONFIG.SKIP_PATH + "?undo=1&d=" + encodeURIComponent(deviceId()) + heardParam(), 4000).then(function (data) {
+          setStatus(data.message || "Like taken back");
+          if (data.undone) {
+            likedId = null;
+            resetVote();
+            log.add("ok", "Thumbs-down: took back the like, no vote counted");
+            nowPlaying.poll();
+          } else if (track === t) look(true);
+        }).catch(function () {
+          if (track === t) look(true);
+          setStatus(navigator.onLine ? "Couldn't take back the like" : "You're offline");
+        }).then(function () { busy = false; ui.skipBtn.classList.remove("is-busy"); });
+      });
+    }
+    return { update: update, takeBack: takeBack, on: function () { return !!track && (busy || likedId === track.id); } };
   })();
 
   // Live title from the backend; a new track id also frees the vote button

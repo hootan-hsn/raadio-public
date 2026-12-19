@@ -336,16 +336,16 @@
           <div class="wave" aria-hidden="true"><canvas id="wave"></canvas><span class="glass-scratch"></span></div>
 
           <div class="controls">
-            <button type="button" id="skip-btn" class="neu-btn neu-btn--round" aria-label="Dislike: enough dislikes skip the song" aria-pressed="false">
-              <svg class="icon icon--lg metal-icon" viewBox="0 0 24 24"><use href="#i-dislike" fill="url(#k-metal)"/><use class="k-layer" href="#i-dislike" fill="url(#k-scratch)" opacity="0.3"/><use class="k-layer" href="#i-dislike" fill="#fff" opacity="0.28" mask="url(#k-lit-1)"/><use class="k-layer" href="#i-dislike" fill="url(#k-scratch)" mask="url(#k-lit-1)"/></svg>
-              <span class="vote-badge" id="vote-badge" hidden></span>
+            <!-- (id kept from when this was "save the song": the key wear and the layout know it by it) -->
+            <button type="button" id="save-btn" class="neu-btn neu-btn--round neu-btn--small" aria-label="Like — keep it on air" aria-pressed="false" hidden>
+              <svg class="icon metal-icon" viewBox="0 0 24 24"><use href="#i-like" fill="url(#k-metal)"/><use class="k-layer" href="#i-like" fill="url(#k-scratch)" opacity="0.3"/><use class="k-layer" href="#i-like" fill="#fff" opacity="0.28" mask="url(#k-lit-1)"/><use class="k-layer" href="#i-like" fill="url(#k-scratch)" mask="url(#k-lit-1)"/></svg>
             </button>
             <button type="button" id="play-btn" class="neu-btn neu-btn--hero" aria-label="Play">
               <svg class="icon icon--xl metal-icon" viewBox="0 0 24 24"><use id="play-icon" href="#i-play" fill="url(#k-metal)"/><use class="k-layer" href="#i-play" fill="url(#k-scratch)" opacity="0.3"/><use class="k-layer" href="#i-play" fill="#fff" opacity="0.28" mask="url(#k-lit-2)"/><use class="k-layer" href="#i-play" fill="url(#k-scratch)" mask="url(#k-lit-2)"/></svg>
             </button>
-            <!-- (id kept from when this was "save the song": the key wear and the layout know it by it) -->
-            <button type="button" id="save-btn" class="neu-btn neu-btn--round neu-btn--small" aria-label="Like — keep it on air" aria-pressed="false" hidden>
-              <svg class="icon metal-icon" viewBox="0 0 24 24"><use href="#i-like" fill="url(#k-metal)"/><use class="k-layer" href="#i-like" fill="url(#k-scratch)" opacity="0.3"/><use class="k-layer" href="#i-like" fill="#fff" opacity="0.28" mask="url(#k-lit-3)"/><use class="k-layer" href="#i-like" fill="url(#k-scratch)" mask="url(#k-lit-3)"/></svg>
+            <button type="button" id="skip-btn" class="neu-btn neu-btn--round" aria-label="Dislike: enough dislikes skip the song" aria-pressed="false">
+              <svg class="icon icon--lg metal-icon" viewBox="0 0 24 24"><use href="#i-dislike" fill="url(#k-metal)"/><use class="k-layer" href="#i-dislike" fill="url(#k-scratch)" opacity="0.3"/><use class="k-layer" href="#i-dislike" fill="#fff" opacity="0.28" mask="url(#k-lit-3)"/><use class="k-layer" href="#i-dislike" fill="url(#k-scratch)" mask="url(#k-lit-3)"/></svg>
+              <span class="vote-badge" id="vote-badge" hidden></span>
             </button>
           </div>
 

@@ -198,6 +198,12 @@ def count_vote(conn, msg_id, voter, kind, now=None):
                         (msg_id, _voter_key(conn, voter), day, kind)).rowcount == 1
 
 
+def drop_vote(conn, msg_id, voter, kind, at):
+    """Forget a vote count_vote noted at that time (a like taken back)."""
+    conn.execute("DELETE FROM song_votes WHERE telegram_msg_id = ? AND voter = ? AND day = ? AND kind = ?",
+                 (msg_id, _voter_key(conn, voter), int(at // DAY), kind))
+
+
 def voters(conn, msg_id, now=None, kind="dislike"):
     """Different listeners who disliked (or, kind="like", liked) the song in the last HALF_DAYS."""
     since = int((now or time.time()) // DAY) - HALF_DAYS

@@ -1,11 +1,11 @@
 /* Raadio service worker: makes the app installable and opens offline.
    It never touches the live stream, the skip API or the studio API. */
-const VERSION = "raadio-public-v6";
+const VERSION = "raadio-public-v7";
 const SHELL = [
   "./",
   "./index.html",
   "./manifest.json",
-  "./icons/flamingo.svg",
+  "./icons/flamingo-float.svg",
   "./icons/flamingo-192.png"
 ];
 const HOME = ["./", "./index.html"].map((p) => new URL(p, self.location.href).pathname);
