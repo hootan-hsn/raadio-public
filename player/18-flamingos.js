@@ -25,13 +25,18 @@
     // (the Persian new year, 13 Mar to Sizdah Bedar, 2 Apr): now and then a black flamingo
     // comes by to wish everyone a happy Nowruz, and two of them tie grass together, the way
     // people tie sabzeh on Sizdah Bedar for a wish. (window.raadioSeason: the page tests)
+    // Also: "yalda" (Shab-e Yalda, the longest night, 20-22 Dec): every fourth visit, from the
+    // second on, brings a pomegranate, and Christmas goes on in between (festive).
     function season() {
       if (typeof window.raadioSeason === "string") return window.raadioSeason;
       var d = new Date(), m = d.getMonth() + 1, day = d.getDate();
+      if (m === 12 && day >= 20 && day <= 22) return "yalda";
       if ((m === 12 && day >= 15) || (m === 1 && day <= 2)) return "xmas";
       if ((m === 3 && day >= 13) || (m === 4 && day <= 2)) return "nowruz";
       return "";
     }
+    // Christmas hats and greetings: Yalda's three days are in the middle of them
+    function festive(sea) { return sea === "xmas" || sea === "yalda"; }
     // Every flamingo off the radio's screen is this one size: flying in, perched, peeking over
     // the top, circling the radio, taking off (the ones on the screen are SCREEN_S)
     var BIRD_S = 0.9;
@@ -55,7 +60,7 @@
                     '<span class="fl-zz" aria-hidden="true"><i>z</i><i>z</i><i>z</i></span>';
       b.style.setProperty("--s", String(BIRD_S));
       var v = { el: b, raf: 0, x: null, y: null, t: 0, rot: 0, flip: false, s: BIRD_S, sink: 0, gliding: false, extra: "", done: false };
-      if (season() === "xmas" && (Math.random() < 0.55 || window.raadioSeason === "xmas")) {
+      if (festive(season()) && (Math.random() < 0.55 || window.raadioSeason === "xmas")) {
         Array.prototype.forEach.call(b.querySelectorAll("svg.fl"), function (sv) { sv.classList.add("has-hat"); });
       }
       b.addEventListener("click", function (e) { e.preventDefault(); caught(v); });
@@ -121,7 +126,7 @@
     function neckFor(v, name, extra) {
       var want = null;
       if (name === "standing") {
-        var map = [["is-landing", "land"], ["is-crouching", "crouch"], ["is-fishing", "fish"], ["is-sleeping", "sleep"], ["is-walking", "walk"], ["is-dancing", "dance"], ["is-shades", "shades"],
+        var map = [["is-landing", "land"], ["is-crouching", "crouch"], ["is-fishing", "fish"], ["is-planting", "plant"], ["is-sleeping", "sleep"], ["is-walking", "walk"], ["is-dancing", "dance"], ["is-shades", "shades"],
                    ["is-preening", "preen"], ["is-singing", "sing"], ["is-heart", "heart"], ["is-kiss", "kiss"], ["is-volley", "volley"]];
         want = "idle";
         for (var m = 0; m < map.length; m++) if (new RegExp("\\b" + map[m][0] + "\\b").test(extra)) { want = map[m][1]; break; }
@@ -704,11 +709,77 @@
       return st;
     }
 
+    var POMEGRANATE = '<svg viewBox="0 0 20 20"><path class="pg-body" d="M10 5.5C4.5 5.5 2 9 2 12.5S5.5 19.5 10 19.5 18 16 18 12.5 15.5 5.5 10 5.5Z"/>' +
+      '<path class="pg-crown" d="M8 6L7.4 3.2 9 4.4 10 2.6 11 4.4 12.6 3.2 12 6Z"/><path class="pg-shine" d="M5.2 10.8Q5.8 8.6 8 7.9"/></svg>';
+    // the radio's screen, and the line its little walkers stand on
+    function screenFloor() {
+      var plate = document.querySelector(".face--front .plate"), floorEl = plate && plate.querySelector(".plate-news");
+      return { r: function () { return rectOf(plate); }, y: function (r) { var f = rectOf(floorEl); return f ? f.top + 1 : r.bottom - 8; } };
+    }
+
+    // 8. a gift on the radio's screen: a little flamingo walks on with something in its beak,
+    //    bends to set it down, says why, then walks back the way it came; the gift stays a
+    //    moment before it fades. o: { svg, cls, W, H (the gift's size, px), greet }
+    function giftVisit(v, o) {
+      var sc = screenFloor(), r0 = sc.r();
+      if (!r0 || r0.width < 200) return false;
+      var S = SCREEN_S, half = 30 * S, dir = Math.random() < 0.5 ? 1 : -1, stopAt = dir > 0 ? 0.32 : 0.68;
+      function spotAt(k) {
+        var r = sc.r() || r0, x0 = dir > 0 ? r.left - half * 1.2 : r.right + half * 1.2, x1 = r.left + r.width * stopAt;
+        return { x: x0 + (x1 - x0) * k, y: sc.y(r), r: r };
+      }
+      var W = o.W, H = o.H, g = fx(0, 0, o.svg, "fx-prop " + o.cls, 60000), put = null;
+      v.cleanup = function () {
+        if (!put) { g.remove(); return; }
+        g.classList.add("is-going"); setTimeout(function () { g.remove(); }, 2600);
+      };
+      function carry() {
+        var b = beakAt(v);
+        g.style.left = (b.x - W / 2 + facing(v) * 3).toFixed(1) + "px"; g.style.top = (b.y - H * 0.55).toFixed(1) + "px";
+        g.style.setProperty("--lean", (facing(v) * 12) + "deg");
+      }
+      function ground() {
+        var r = sc.r() || r0;
+        g.style.left = (r.left + put.dx - W / 2).toFixed(1) + "px"; g.style.top = (sc.y(r) - H + 1).toFixed(1) + "px";
+      }
+      function show(p, back) { onScreen(v, p, back ? dir > 0 : dir < 0, S); }
+      side(v, true); pose(v, "standing", "is-on-display is-walking");
+      run(v, [
+        [3400, function (k) { show(spotAt(easeOut(Math.min(1, k * 1.05)))); carry(); if (k >= 1) pose(v, "standing", "is-on-display"); }],
+        [400, function () { show(spotAt(1)); carry(); }],
+        [2200, function (k) {                     // bends to set it down
+          show(spotAt(1)); pose(v, "standing", "is-on-display is-planting");
+          if (!put && k * 2200 > 1100) {
+            var r = sc.r() || r0;
+            put = { dx: beakAt(v).x + facing(v) * 4 - r.left };
+            g.classList.add("is-put"); g.style.removeProperty("--lean");
+          }
+          if (put) ground(); else carry();
+        }],
+        [5600 + LINGER + 4000, function (k) {
+          show(spotAt(1)); ground();
+          pose(v, "standing", "is-on-display");
+          if (o.greet && !v.bubble && k > 0.04) say(v, o.greet, 3800);
+        }],
+        [3400, function (k) { pose(v, "standing", "is-on-display is-walking"); show(spotAt(1 - (easeIn(k) * 0.4 + k * 0.6)), true); ground(); }]
+      ]);
+      return true;
+    }
+
     // A visit: one bird, and now and then a second one a few seconds behind it
+    var yaldaTurn = 0;
     function visit(kind) {
       if (typeof kind !== "string") timer = 0;     // (called by the timer)
       if (out.length >= 3) return;
       if (!allowed() || !engine.isOn()) { if (!out.length) schedule(30000); return; }
+      // Yalda's pomegranate has its own turn, in between the others, not left to chance
+      if (typeof kind !== "string" && !out.length && season() === "yalda" && yaldaTurn++ % 4 === 1) kind = "yalda";
+      if (kind === "yalda") {
+        var gv = Visitor(); out.push(gv); gv.kind = "display";
+        Array.prototype.forEach.call(gv.el.querySelectorAll("svg.fl"), function (sv) { sv.classList.remove("has-hat"); });   // (no Santa hat for Yalda)
+        if (!giftVisit(gv, { svg: POMEGRANATE, cls: "fx-pomegranate", W: 13, H: 13, greet: "Happy Yalda!" })) { leave(gv); schedule(30000); }
+        return;
+      }
       var L = loyalty(), roll = Math.random();
       if (kind === "crash" || (typeof kind !== "string" && !out.length && roll < 0.08 + 0.17 * L)) {
         if (crashVisit()) return;
@@ -733,7 +804,7 @@
         v.el.style.setProperty("--fl-line", "var(--fl-black)");
         v.black = true;
         kind = "perch";
-      } else if (kind === "xmas" || (sea === "xmas" && typeof kind !== "string" && Math.random() < 0.25)) {
+      } else if (kind === "xmas" || (festive(sea) && typeof kind !== "string" && Math.random() < 0.25)) {
         v.greet = "Merry Christmas!";
         Array.prototype.forEach.call(v.el.querySelectorAll("svg.fl"), function (sv) { sv.classList.add("has-hat"); });
         kind = "perch";
@@ -1043,6 +1114,10 @@
       var card = document.querySelector(".face--front"), cr = card && card.getBoundingClientRect();
       // (on a phone it always dips a little, so you notice the sky; elsewhere only if needed)
       var drop = cr && cr.width ? Math.max(vw < 720 ? 44 : 0, Math.round(ir.bottom + 26 - cr.top)) : 0;
+      // (on a short phone the radio reaches almost to the bottom: its keys stay on the screen, as
+      // long as that leaves the name plate clear of the writing)
+      var keysR = card && rectOf(card.querySelector(".controls")), nameR = card && rectOf(card.querySelector(".nameplate"));
+      if (drop && keysR && nameR) drop = Math.min(drop, Math.max(0, Math.floor(window.innerHeight - 6 - keysR.bottom), Math.round(ir.bottom + 4 - nameR.top)));
       if (drop && !flipped) {
         glide(Math.min(drop, 140));
         document.body.classList.add("is-skywriting");
