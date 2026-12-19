@@ -211,8 +211,8 @@
       var vw = window.innerWidth, vh = window.innerHeight;
       var fromLeft = avoid != null ? avoid > 0.5 : Math.random() < 0.5, dir = fromLeft ? 1 : -1;
       var sx = fromLeft ? -FW : vw + FW, sy = vh * (0.06 + Math.random() * 0.28), ex = fromLeft ? vw + FW : -FW, ey = -FH - vh * 0.08;
-      var act = activity(), stay = LINGER + (act === "is-fishing" ? 7400 : act === "is-sleeping" ? 9000 : act === "is-preening" ? 8200 :
-                                             act === "is-shades" ? 8000 : 6000 + Math.random() * 3000);
+      var act = activity(), stay = LINGER + (act === "is-fishing" ? 12800 : act === "is-sleeping" ? 13000 : act === "is-preening" ? 11500 :
+                                             act === "is-shades" ? 11500 : act === "is-singing" ? 11200 : act === "is-dancing" ? 9000 + Math.random() * 3000 : 7000 + Math.random() * 3000);
       var talk = (act === "" || act === "is-dancing" || act === "is-shades") && Math.random() < 0.5;
       if (v.greet) { talk = true; if (act === "is-sleeping" || act === "is-fishing" || act === "is-preening") act = ""; }
       var from = null;
@@ -347,8 +347,36 @@
       var b = body(v);
       return { x: b.left + b.width * (v.el.getAttribute("data-left") === "1" ? 0.28 : 0.72), y: b.top + b.height * 0.15 };
     }
-    // the bubble grows from its point, stays clear of the bird as it moves (a dotted line
-    // leads back to the beak), and shrinks back into the point
+    // What a bird takes up on the screen: its drawing's own box, and whatever reaches out of
+    // it (the head, a hat, a wing, a fish in its beak)
+    function room(v) {
+      var stand = has(v, "is-standing"), svg = v.el.querySelector(stand ? ".fl-pose--stand .fl" : ".fl-pose--fly .fl"), b = body(v);
+      var u = { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+      if (!svg) return u;
+      var parts = stand ? ".fl-headgroup > g:first-of-type, .fl-body, .fl-hatat" + (svg.classList.contains("has-fish") ? ", .fl-fish" : "") + (has(v, "is-dancing") ? ", .fl-wingup" : "")
+                        : ".fl-flybody, .fl-wing--near";
+      Array.prototype.forEach.call(svg.querySelectorAll(parts), function (p) {
+        var r = p.getBoundingClientRect();
+        if (!r.width && !r.height) return;
+        u.left = Math.min(u.left, r.left); u.top = Math.min(u.top, r.top); u.right = Math.max(u.right, r.right); u.bottom = Math.max(u.bottom, r.bottom);
+      });
+      return u;
+    }
+    // how far in from each edge of the screen a notch or a rounded corner reaches
+    function notches() {
+      var e = document.createElement("div"), o = { top: 0, right: 0, bottom: 0, left: 0 };
+      e.style.cssText = "position:fixed;visibility:hidden;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)";
+      layer.appendChild(e);
+      var c = getComputedStyle(e);
+      for (var k in o) o[k] = parseFloat(c.getPropertyValue("padding-" + k)) || 0;
+      e.remove();
+      return o;
+    }
+    // The bubble grows from its point, and shrinks back into it. It's never over a bird, nor
+    // under one, and always whole on the screen: in front of its bird, else above it, else
+    // behind it, else the same again with the words on more lines. It keeps its place until
+    // a bird comes too near; with no place left it's away until there is one, and it's gone
+    // before its bird takes off. The dots from its point stop short of the bird.
     function say(v, text, ms) {
       if (!text || v.done) return;
       var bub = document.createElement("div"), words = document.createElement("span");
@@ -359,41 +387,70 @@
       bub.appendChild(words);
       layer.appendChild(bub);
       v.bubble = bub;
-      var bw = bub.offsetWidth, bh = bub.offsetHeight, was = "";   // (its size stays put while it's up)
+      var EDGE = 8, GAP = 20, NEAR = 10, n = notches(), was = "", cur = null, env = null, beakY = null, last = performance.now(), ending = false;
+      // its shapes, the first it has room for: as it is, then narrower and on more lines
+      var shapes = [{ w: 0 }, { w: 132 }, { w: 96 }].map(function (s) {
+        if (s.w) { bub.classList.add("is-wrapped"); bub.style.maxWidth = s.w + "px"; }
+        return { w: s.w, bw: Math.ceil(bub.offsetWidth), bh: bub.offsetHeight };
+      });
+      function shape(i) { bub.classList.toggle("is-wrapped", i > 0); bub.style.maxWidth = i ? shapes[i].w + "px" : ""; }
+      shape(0);
+      function hits(a, b, m) { return a.x < b.right + m && a.x + a.bw > b.left - m && a.y < b.bottom + m && a.y + a.bh > b.top - m; }
+      // the place on one side of the bird, or null when it doesn't fit there
+      function at(side, i, B, p, others, m) {
+        var sh = shapes[i], bw = sh.bw, bh = sh.bh, vw = window.innerWidth, vh = window.innerHeight;
+        var L = EDGE + n.left, R = vw - EDGE - n.right, T = EDGE + n.top, D = vh - EDGE - n.bottom, o = { i: i, side: side, bw: bw, bh: bh };
+        if (side === "b") { o.x = Math.max(L, Math.min(R - bw, p.x - bw / 2)); o.y = B.top - bh - GAP; }
+        else { o.x = side === "l" ? B.right + GAP : B.left - GAP - bw; o.y = Math.max(T, Math.min(D - bh, p.y - bh / 2)); }
+        if (o.x < L || o.x + bw > R || o.y < T || o.y + bh > D) return null;
+        for (var j = 0; j < others.length; j++) if (hits(o, others[j], m)) return null;
+        return o;
+      }
       function pos() {
         if (v.done || !bub.isConnected) return;
-        // Never over a bird: in front of the beak past the whole bird, else above the whole
-        // bird, else behind it. A dotted line runs from the bubble's point back to the beak.
-        var p = beakAt(v), b = body(v);
-        var vw = window.innerWidth, vh = window.innerHeight, g = 12, x, y, side;
-        var facesLeft = v.el.getAttribute("data-left") === "1";
-        var ahead = facesLeft ? Math.min(p.x, b.left) - g - bw : Math.max(p.x, b.right) + g;
-        var midY = Math.max(8, Math.min(vh - bh - 8, p.y - bh / 2));
-        if (ahead >= 8 && ahead + bw <= vw - 8) { x = ahead; y = midY; side = facesLeft ? "r" : "l"; }
-        else if (b.top - bh - g >= 8) { x = Math.max(8, Math.min(vw - bw - 8, p.x - bw / 2)); y = b.top - bh - g; side = "b"; }
-        else {
-          x = facesLeft ? Math.max(p.x, b.right) + g : Math.min(p.x, b.left) - g - bw;
-          x = Math.max(8, Math.min(vw - bw - 8, x)); y = midY; side = facesLeft ? "l" : "r";
-        }
-        var tx, ty, stalk;
-        if (side === "b") { tx = Math.max(11, Math.min(bw - 11, p.x - x)); ty = bh; stalk = p.y - (y + bh) - 6; }
-        else { ty = Math.max(9, Math.min(bh - 9, p.y - y)); tx = side === "l" ? 0 : bw; stalk = side === "l" ? x - p.x - 6 : p.x - (x + bw) - 6; }
-        var X = x.toFixed(0), Y = y.toFixed(0), TX = tx.toFixed(0), TY = ty.toFixed(0), ST = Math.max(0, stalk).toFixed(0);
-        var now = side + X + "," + Y + "," + TX + "," + TY + "," + ST;
-        if (now !== was) {                 // (a bird standing still costs the page nothing)
-          was = now;
-          bub.setAttribute("data-tail", side);
-          bub.style.setProperty("--tail-x", TX + "px");
-          bub.style.setProperty("--tail-y", TY + "px");
-          bub.style.setProperty("--stalk", ST + "px");
-          bub.style.transformOrigin = TX + "px " + TY + "px";
-          bub.style.left = X + "px"; bub.style.top = Y + "px";   // (not a transform: the pop-in scale would carry it off)
-        }
         requestAnimationFrame(pos);
+        if (!ending && (!has(v, "is-standing") || has(v, "is-crouching"))) { ending = true; bub.classList.remove("is-in"); }    // (off it goes)
+        var t = performance.now(), dt = Math.min(80, Math.max(1, t - last)), now = room(v), bk = beakAt(v), facesLeft = v.el.getAttribute("data-left") === "1";
+        last = t;
+        // (the room it needs grows at once as it moves, and shrinks back slowly: the bubble
+        // doesn't jiggle along with every nod)
+        if (!env) env = now;
+        else {
+          var k = 1 - Math.exp(-dt / 1600);
+          env = { left: now.left < env.left ? now.left : env.left + (now.left - env.left) * k, top: now.top < env.top ? now.top : env.top + (now.top - env.top) * k,
+                  right: now.right > env.right ? now.right : env.right + (now.right - env.right) * k, bottom: now.bottom > env.bottom ? now.bottom : env.bottom + (now.bottom - env.bottom) * k };
+        }
+        beakY = beakY == null ? bk.y : beakY + (bk.y - beakY) * (1 - Math.exp(-dt / 350));
+        var p = { x: bk.x, y: beakY }, others = out.filter(function (o) { return o !== v && !o.done; }).map(room);
+        var o = cur && at(cur.side, cur.i, env, p, others, NEAR);
+        if (!o && !ending) {
+          var ahead = facesLeft ? "r" : "l", behind = facesLeft ? "l" : "r";
+          for (var i = 0; i < shapes.length && !o; i++) o = at(ahead, i, env, p, others, NEAR + 14) || at("b", i, env, p, others, NEAR + 14) || at(behind, i, env, p, others, NEAR + 14);
+        }
+        if (!o || !cur || o.side !== cur.side || o.i !== cur.i) {
+          // (gone from where it was at once; then it grows again in its new place)
+          bub.classList.add("is-off"); bub.classList.remove("is-in");
+          cur = o;
+          if (!o) { was = ""; return; }
+          shape(o.i);
+          if (!ending) requestAnimationFrame(function () { bub.classList.remove("is-off"); void bub.offsetWidth; if (!ending) bub.classList.add("is-in"); });
+        }
+        var tx, ty;
+        if (o.side === "b") { tx = Math.max(13, Math.min(o.bw - 13, p.x - o.x)); ty = o.bh; }
+        else { ty = Math.max(10, Math.min(o.bh - 10, p.y - o.y)); tx = o.side === "l" ? 0 : o.bw; }
+        var X = o.x.toFixed(0), Y = o.y.toFixed(0), TX = tx.toFixed(0), TY = ty.toFixed(0), key = o.side + X + "," + Y + "," + TX + "," + TY;
+        if (key === was) return;           // (a bird standing still costs the page nothing)
+        was = key;
+        bub.setAttribute("data-tail", o.side);
+        bub.style.setProperty("--tail-x", TX + "px");
+        bub.style.setProperty("--tail-y", TY + "px");
+        bub.style.setProperty("--stalk", (GAP - 8) + "px");
+        bub.style.transformOrigin = TX + "px " + TY + "px";
+        bub.style.left = X + "px"; bub.style.top = Y + "px";   // (not a transform: the pop-in scale would carry it off)
       }
+      bub.classList.add("is-off");
       pos();
-      requestAnimationFrame(function () { requestAnimationFrame(function () { bub.classList.add("is-in"); }); });
-      setTimeout(function () { bub.classList.remove("is-in"); setTimeout(function () { bub.remove(); }, 420); }, ms || 4800);
+      setTimeout(function () { ending = true; bub.classList.remove("is-in"); setTimeout(function () { bub.remove(); }, 420); }, ms || 4800);
     }
 
     // Little things that come off a bird: a note it sings, a feather it lets go, the glint
@@ -743,9 +800,11 @@
       el.innerHTML = '<img src="icons/flamingo.svg" alt="" draggable="false">';
       wave.appendChild(el);
       floatie = el;
+      el._poke = null;
       // mostly right to left, the way the float's flamingo faces
       var t0 = performance.now(), dur = 22000 + Math.random() * 8000, ltr = Math.random() < 0.3;
-      function frame(t) {
+      function frame() {
+        var t = performance.now();
         if (!el.isConnected) { floatie = null; return; }
         var k = (t - t0) / dur, W = wave.clientWidth, w = el.offsetWidth || 40;
         if (k >= 1 || document.hidden) { el.remove(); floatie = null; floatLater(); return; }   // (stopped: it floats on out)
@@ -770,12 +829,54 @@
           var mask = "linear-gradient(to right," + stops.join(",") + ")";
           el.style.webkitMaskImage = mask; el.style.maskImage = mask;
         }
-        var bob = Math.sin(t / 620) * 2.2 + Math.sin(t / 1370) * 1.3, tilt = Math.sin(t / 900) * 5 + Math.sin(t / 2300) * 2;
-        el.style.transform = "translate(" + x.toFixed(1) + "px," + bob.toFixed(1) + "px) rotate(" + tilt.toFixed(1) + "deg)" + (ltr ? " scaleX(-1)" : "");
+        // (it bobs and tips within the window's height, whatever that is: never cut off)
+        var H = wave.clientHeight, amp = Math.min(1, H / 54);
+        var bob = (Math.sin(t / 620) * 2 + Math.sin(t / 1370) * 1.2) * amp, tilt = Math.sin(t / 900) * 5 + Math.sin(t / 2300) * 2;
+        // poked: pushed down into the water, then it pops up and rocks until it's calm again
+        var sy = 1, sx = 1;
+        if (el._poke) {
+          var s = (t - el._poke.at) / 1000, d = s < 0.16 ? Math.sin(s / 0.16 * Math.PI / 2) : Math.exp(-2.3 * (s - 0.16)) * Math.cos(8.5 * (s - 0.16));
+          if (s > 2.6) el._poke = null;
+          else {
+            bob = bob * (1 - Math.min(1, Math.abs(d))) + (d > 0 ? d * H * 0.13 : d * H * 0.07);
+            sy = 1 - 0.4 * Math.max(0, d); sx = 1 + 0.14 * Math.max(0, d);
+            tilt += el._poke.side * Math.exp(-1.7 * s) * Math.sin(8.5 * s) * 9;
+          }
+        }
+        el.style.transform = "translate(" + x.toFixed(1) + "px," + bob.toFixed(1) + "px) rotate(" + tilt.toFixed(1) + "deg) scale(" + (ltr ? -sx : sx).toFixed(3) + "," + sy.toFixed(3) + ")";
         requestAnimationFrame(frame);
       }
       requestAnimationFrame(frame);
     }
+    // a tap on it pokes it into the water: a splash and rings where it went under (the bars are
+    // drawn over it, so the window takes the tap and looks whether it was on the flamingo)
+    (function () {
+      var wave = document.querySelector(".face--front .wave");
+      if (!wave) return;
+      wave.addEventListener("pointerdown", function (e) {
+        var el = floatie;
+        if (!el || !el.isConnected) return;
+        var b = el.getBoundingClientRect(), w = wave.getBoundingClientRect(), slack = 8;   // (it's small: a finger may land beside it)
+        if (e.clientX < b.left - slack || e.clientX > b.right + slack) return;
+        var t = performance.now();
+        if (el._poke && t - el._poke.at < 260) return;
+        el._poke = { at: t, side: e.clientX < b.left + b.width / 2 ? 1 : -1 };
+        var k = wave.offsetWidth ? w.width / wave.offsetWidth : 1;      // (the card may be drawn scaled)
+        var fx = document.createElement("div");
+        fx.className = "wave-splash"; fx.setAttribute("aria-hidden", "true");
+        fx.style.left = ((b.left + b.width / 2 - w.left) / k).toFixed(1) + "px";
+        for (var i = 0; i < 7; i++) {
+          var p = document.createElement("i");
+          p.style.setProperty("--dx", ((i - 3) * 6 + (Math.random() * 4 - 2)).toFixed(1) + "px");
+          p.style.setProperty("--dy", (-(0.34 + Math.random() * 0.2) * wave.clientHeight).toFixed(1) + "px");
+          p.style.animationDelay = (Math.random() * 60).toFixed(0) + "ms";
+          fx.appendChild(p);
+        }
+        fx.appendChild(document.createElement("b")); fx.appendChild(document.createElement("b"));
+        wave.appendChild(fx);
+        setTimeout(function () { fx.remove(); }, 1300);
+      }, { passive: true });
+    })();
     engine.on("state", function (st) { if (st === "live" && !floatTimer && !perf.reducedMotion) floatLater(15000 + Math.random() * 25000); });
 
     /* ---- the catch window: the flamingo looks at you; you type; the note rolls up into

@@ -54,7 +54,7 @@
       return '<svg class="fl ' + (cls || "") + '" viewBox="0 0 140 70" aria-hidden="true">' +
         net("flyWing", "fl-wing fl-wing--far") +
         '<g class="fl-flybody">' + net("fly") + tip("fly") + hat(EYE.fly, 1.45) + eye(EYE.fly) + '</g>' +
-        net("flyWing", "fl-wing fl-wing--near") + '</svg>';
+        net("flyWing", "fl-wing fl-wing--near") + room(-20, -30, 180, 130) + '</svg>';
     }
     // The standing bird's neck is a chain that bends. RIG has its joint on the body, the
     // widths along it, the places of the corners down each side (closer together round the
@@ -125,7 +125,7 @@
         R = R.map(function (p, j) { return turn(p, RIG.uR[j]); });
         T = turn(T, 1);
       }
-      return { L: L, R: R, tip: T, ha: A[Math.max(0, n - 9)] };
+      return { L: L, R: R, tip: T, ha: A[Math.max(0, n - 9)], ax: A[r], f: Math.cos(Math.PI * tt) };
     }
     function neckShape(a, s, jd, jr, tt) { return bandOf(chainXY(a, s, jd, jr), tt); }
     function f1(v) { return Math.round(v * 10) / 10; }
@@ -160,10 +160,24 @@
         EYE_R = Math.min(2, best * 0.86);
       }
       var e = EYE_TRI < 0 ? [sh.tip[0], sh.tip[1]] : incentre(seq[EYE_TRI], seq[EYE_TRI + 1], seq[EYE_TRI + 2]);
-      return { rim: rim, lines: lines, tip: tipD, eye: [e[0], e[1]], at: sh.tip, ha: sh.ha };
+      return { rim: rim, lines: lines, tip: tipD, eye: [e[0], e[1]], at: sh.tip, ha: sh.ha, ax: sh.ax, f: sh.f };
     }
     var UP = neckDraw(neckShape(RIG.P.up.a, RIG.P.up.s)), HA_UP = UP.ha;
     var EYE_UP = [f1(UP.eye[0]), f1(UP.eye[1]), Math.round(EYE_R * 100) / 100];
+    // The hat sits on the crown and goes with the head: turned as the head is (it used to stay
+    // level, across the beak of a bowed head), and narrowing and opening out the other way with
+    // it when the neck swings round to look back
+    function hatTurn(d) {
+      var t = d.ha - HA_UP, c = Math.cos(t), s = Math.sin(t), nx = -Math.sin(d.ax), ny = Math.cos(d.ax), g = d.f - 1;
+      var k1 = g * (nx * c + ny * s), k2 = g * (ny * c - nx * s);
+      var a = c + nx * k1, b = s + ny * k1, e = -s + nx * k2, f = c + ny * k2;
+      return "matrix(" + a.toFixed(3) + " " + b.toFixed(3) + " " + e.toFixed(3) + " " + f.toFixed(3) + " " +
+        f1(d.eye[0] - a * EYE_UP[0] - e * EYE_UP[1]) + " " + f1(d.eye[1] - b * EYE_UP[0] - f * EYE_UP[1]) + ")";
+    }
+    // Nothing to see: it only tells the browser how much room a drawing can take up (a hat on
+    // a head thrown back is well outside the drawing's own box). Safari works that out once,
+    // and cut off whatever moved out past it later.
+    function room(x, y, w, h) { return '<path class="fl-room" d="M' + x + " " + y + "h" + w + "v" + h + "h" + (-w) + 'Z"/>'; }
     // sunglasses, drawn round the eye (0, 0): the near lens over it, a sliver of the far lens
     // beyond the bridge of the beak, the arm back over the head
     var SHADES = '<g class="fl-shades"><path class="fl-lens" d="M-3 -1.7H2.7Q3.2 -1.7 3.1 -1.1L2.5 1.4Q2.3 2.1 1.6 2.1H-1.9Q-2.6 2.1 -2.8 1.4L-3.4 -1.1Q-3.5 -1.7 -3 -1.7Z' +
@@ -188,14 +202,15 @@
       return '<defs><clipPath id="' + id + '"><path clip-rule="evenodd" d="M-60 -60H140V180H-60Z' + RIG.clip + '"/></clipPath></defs>' +
         '<g class="fl-headgroup" clip-path="url(#' + id + ')"><g><path class="fl-net" d="' + UP.lines + '"/><path class="fl-rim" d="' + UP.rim + '"/></g>' +
         '<path class="fl-tip" d="' + UP.tip + '"/>' +
-        '<g class="fl-eyeat">' + hat(EYE_UP) + eye(EYE_UP, scale) + shut(EYE_UP) + '</g>' + SHADES +
-        '<g class="fl-fish" transform="' + fishAt(UP.at) + '"><path class="fl-rim" d="' + FISH + '"/></g></g>';
+        '<g class="fl-eyeat">' + eye(EYE_UP, scale) + shut(EYE_UP) + '</g>' + SHADES +
+        '<g class="fl-fish" transform="' + fishAt(UP.at) + '"><path class="fl-rim" d="' + FISH + '"/></g></g>' +
+        '<g class="fl-hatat">' + hat(EYE_UP) + '</g>';      // (outside the clip: a hat is never cut by the body)
     }
     function svgStanding(cls) {
       // (the body can lean forward over its legs; for dancing, its wings flick open above its back)
       return '<svg class="fl ' + (cls || "") + '" viewBox="0 0 70 110" aria-hidden="true">' + net("standLegs") +
         '<g class="fl-lean"><g class="fl-wingup">' + net("standWing", "fl-wingup-far") + net("standWing") + '</g>' +
-        net("stand", "fl-body") + '<path class="fl-rim fl-chest" d="' + RIG.chest + '" opacity="0"/>' + headgroup() + '</g></svg>';
+        net("stand", "fl-body") + '<path class="fl-rim fl-chest" d="' + RIG.chest + '" opacity="0"/>' + headgroup() + '</g>' + room(-40, -40, 150, 160) + '</svg>';
     }
     // side on, for the catch window: one eye on you; now and then it swings its neck round
     // to look with the other eye, like a real bird (act(svg, "look"))
@@ -223,7 +238,8 @@
       bump: ["toss", -6, -2.6, 0],                       // ...and heading it up
       startle: ["up", -8, -3, 0],                        // tapped: neck shoots up, head back
       landA: ["up", -7, -2.4, 0],                        // touching down: the neck still up from the flight...
-      crouch: ["up", 9, 2.6, 0]                          // about to take off: neck drawn in, head down
+      crouch: ["up", 9, 2.6, 0],                         // about to take off: neck drawn in, head down
+      peer: ["up", 9, 2, 0]                              // looking down at the water
     };
     // How a move goes: eased in and out, or out only, or past the pose and back ("back", a
     // little; "snap", more: quick moves have a little follow-through)
@@ -240,11 +256,16 @@
     // "shades-beak"/"shades-on", and "note"/"feather" (for the page: a note sung, a feather
     // let go). The ones that repeat go round for a while.
     var ACTS = {
-      fish: [["up", 250], ["reach", 850, null, "inout", 0.3], ["feed", 750, null, "out", 0.3], ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1],
-             ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1], ["reach", 650, "fish", "inout", -0.2], ["up", 760, null, "back", 0.25], ["up", 800],
-             ["toss", 280, null, "out", 0.1], ["toss", 160, "gulp"], ["up", 520, null, "back", 0.2]],
-      sleep: [["up", 300], ["rest", 1100, "shut", "inout", 0.25], ["tuck", 700, null, "inout", -0.35, "pos"], ["tuck", 5200],
-              ["rest", 650, "open", "inout", 0.35, "pos"], ["up", 900, null, "back", 0.25]],     // (the head dives in first, and comes out last)
+      // (it eyes the water, dips and comes up with nothing, looks about, goes down again and has
+      // one, shows it off to both sides, and swallows it)
+      fish: [["up", 250], ["peer", 650, null, "inout", 0.25], ["peer", 400], ["reach", 800, null, "inout", 0.3], ["feed", 650, null, "out", 0.3], ["dab", 380, null, "inout", 0.1], ["feed", 380, null, "inout", 0.1],
+             ["reach", 520, null, "inout", -0.2], ["up", 680, null, "back", 0.25], ["lookL", 380], ["lookL", 320], ["peer", 520, null, "inout", 0.25], ["peer", 350],
+             ["reach", 650, null, "inout", 0.3], ["feed", 550, null, "out", 0.3], ["dab", 340, null, "inout", 0.1], ["feed", 340, null, "inout", 0.1],
+             ["dab", 340, null, "inout", 0.1], ["reach", 650, "fish", "inout", -0.2], ["up", 760, null, "back", 0.25], ["up", 350], ["lookR", 380], ["lookR", 420], ["lookL", 480], ["lookL", 420],
+             ["up", 320], ["toss", 280, null, "out", 0.1], ["toss", 160, "gulp"], ["up", 520, null, "back", 0.2]],
+      // (it nods off, catches itself, nods again, and only then gives in; awake, it stretches)
+      sleep: [["up", 300], ["crouch", 1000, null, "inout", 0.3], ["up", 260, null, "snap", 0.1], ["up", 450], ["crouch", 900, null, "inout", 0.3], ["rest", 1100, "shut", "inout", 0.25], ["tuck", 700, null, "inout", -0.35, "pos"], ["tuck", 5600],
+              ["rest", 650, "open", "inout", 0.35, "pos"], ["up", 900, null, "back", 0.25], ["startle", 650, null, "inout", 0.3], ["startle", 350], ["up", 600, null, "inout", 0.3]],     // (the head dives in first, and comes out last)
       walk: [], idle: [], dance: [], look: [], cheer: [],
       take: [["upT", 160, null, "inout", 0]],
       heart: [["up", 300], ["heart", 1400, null, "inout", 0.35], ["heart", 700], ["nuzzle", 480], ["heart", 480], ["nuzzle", 480], ["heart", 2800], ["up", 1000, null, "inout", 0.25]],
@@ -262,7 +283,11 @@
                       ["preen1", 240, null, "inout", 0.05], ["preen2", 240, null, "inout", 0.05], ["preen1", 240, null, "inout", 0.05], ["up", 650, null, "back", 0.25], ["up", 400]);
       ACTS.sing.push(["singA", 380, "note", "back", 0.25], ["singA", 260], ["singB", 380], ["singA", 300, "note", "back", 0.25], ["singB", 420], ["up", 300]);
     }
-    for (q = 0; q < 12; q++) ACTS.shades.push(["bob1", 250, null, "inout", 0.3], ["bob2", 250, null, "inout", 0.3]);     // (cool now: bobbing to the music)
+    ACTS.sing.push(["singA", 420, "note", "back", 0.25], ["singA", 1100, "note"], ["up", 420], ["crouch", 520, null, "inout", 0.25], ["crouch", 420], ["up", 600, null, "back", 0.25]);   // (a long last note, and a bow)
+    for (q = 0; q < 16; q++) {                                        // (cool now: bobbing to the music...
+      ACTS.shades.push(["bob1", 250, null, "inout", 0.3], ["bob2", 250, null, "inout", 0.3]);
+      if (q === 7) ACTS.shades.push(["lookR", 380, null, "inout", 0.25], ["lookR", 750], ["lookL", 450, null, "inout", 0.25], ["lookL", 750]);   // ...and letting everyone see them)
+    }
     for (q = 0; q < 4; q++) ACTS.cheer.push(["bob1", 220, null, "inout", 0.3], ["bob2", 220, null, "inout", 0.3]);
     ACTS.cheer.push(["up", 400]);
     for (var w = 0; w < 30; w++) {
@@ -283,7 +308,7 @@
         st = svg._neck = { a: RIG.P.up.a.slice(), s: RIG.P.up.s, lean: 0, jd: 0, jr: 0, tt: 0, at: UP.at, raf: 0, ch: null, pop: 0,
           net: hg.querySelector(".fl-net"), rim: hg.querySelector(".fl-rim"), tip: hg.querySelector(".fl-tip"),
           eye: hg.querySelector(".fl-eyeat"), fish: hg.querySelector(".fl-fish"), lean_g: svg.querySelector(".fl-lean"), chest: svg.querySelector(".fl-chest"),
-          shades: hg.querySelector(".fl-shades") };
+          shades: hg.querySelector(".fl-shades"), hatat: svg.querySelector(".fl-hatat") };
       }
       if (st.raf) cancelAnimationFrame(st.raf);
       st.raf = 0;
@@ -315,6 +340,7 @@
         var d = neckDraw(st.ch ? bandOf(st.ch, st.tt) : neckShape(st.a, st.s, st.jd, st.jr, st.tt));
         st.net.setAttribute("d", d.lines); st.rim.setAttribute("d", d.rim); st.tip.setAttribute("d", d.tip);
         st.eye.setAttribute("transform", "translate(" + f1(d.eye[0] - EYE_UP[0]) + " " + f1(d.eye[1] - EYE_UP[1]) + ")");
+        if (st.hatat) st.hatat.setAttribute("transform", hatTurn(d));
         st.fish.setAttribute("transform", fishAt(d.at));
         st.at = d.at;
         if (st.shades) {        // worn on the eye, turning with the head; or held crosswise in the beak

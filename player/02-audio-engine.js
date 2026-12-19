@@ -12,6 +12,7 @@
     var gen = 0, held = null, holdTimer = null, fadeTimer = null;
     var lastTime = 0, lastAdvance = 0, lastBufEnd = 0, lastGrow = 0;
     var interrupted = 0, intTimer = 0;     // when the phone paused us (see the "pause" listener)
+    var probing = 0, lastTryAt = 0, tryAway = false;   // (see probe; tryAway: the last start was made in the background)
     var bufDelay = 7; // seconds buffered ahead (Icecast's burst, see streamInfo); set from the stream on each connect (resetWatch)
     // The moment being heard, on this device's clock, driven by the audio element's own
     // playback position: it moves exactly as the sound does (stops on a stall, speeds up
@@ -85,23 +86,85 @@
       // you return to Raadio or press play on the lock screen.
       el.addEventListener("pause", function () {
         if (el !== cur || !wanted || el.ended || !el.getAttribute("src") || el.src === keep.src) return;
-        if (fadeTimer || interrupted) return;
-        interrupted = Date.now();
-        emit("state", "paused");
-        clearTimeout(intTimer);
-        // not back within 20 s: let the connection go (no data used while it waits)
-        intTimer = setTimeout(function () {
-          if (interrupted && cur.paused) { gen++; release(cur); release(nxt); stopKeep(); connecting = false; }
-        }, 20000);
+        if (interrupted) return;
+        if (fadeTimer) {
+          // Mid-crossfade it's either the phone, which pauses both streams, or the browser: Chrome
+          // on Android pauses a stream that was still quiet while the page is in the background.
+          // Start that one again; if the phone won't, it's an interruption after all. (Told apart
+          // a moment later: the two pauses come one by one)
+          var other = nxt;
+          setTimeout(function () {
+            if (el !== cur || !wanted || interrupted || !el.paused) return;
+            if (fadeTimer && other.paused) { interrupt(); return; }
+            var again = el.play();
+            if (again && again.catch) again.catch(function () { if (el === cur && wanted && el.paused && !interrupted) interrupt(); });
+          }, 150);
+          return;
+        }
+        interrupt();
       });
       el.addEventListener("play", function () {
-        if (el !== cur || !interrupted) return;
+        if (el !== cur || !interrupted || probing) return;
         var away = Date.now() - interrupted;
         interrupted = 0; clearTimeout(intTimer);
         // handed back quickly: carry on; after a longer pause, jump back to what's on air now
         if (away > 8000) connect("resume"); else emit("state", "live");
       });
     });
+
+    var ANDROID_PHONE = /Android/.test(navigator.userAgent);
+    function interrupt() {
+      interrupted = Date.now();
+      // (a switch of quality under way is let go: its new stream went on by itself, kept asking
+      // the phone for the sound back during a call, and left the radio off after it)
+      endFade();
+      if (weak.drop) weak.drop();
+      emit("state", "paused");
+      clearTimeout(intTimer);
+      // not back within 20 s: let the connection go. The paused player itself stays as it is:
+      // it's the one Android gives the sound back to when a call is over
+      intTimer = setTimeout(function () {
+        if (interrupted && cur.paused) { gen++; release(nxt); stopKeep(); connecting = false; if (cur._feed) cur._feed.stop(); }
+      }, 20000);
+      // A call in the first seconds of a stream started in the background: Android hadn't come
+      // to know it yet, and doesn't give it the sound back. So it's tried again now and then, at
+      // a whisper, for as long as a call may ring or be short (see probe)
+      if (ANDROID_PHONE && document.hidden && tryAway && Date.now() - lastTryAt < 5000) {
+        probesTo = interrupted + 300000;
+        clearTimeout(probeT); probeT = setTimeout(probe, 5000);
+      }
+    }
+    // Back on screen after the phone took the sound (Android). An incoming call lights the
+    // screen up and shows the page for a moment while it's still ringing, and any sound tried
+    // then is refused. Worse, Android then no longer gives the sound back to the paused stream
+    // when the call is over: declined with a message, the radio stayed off until it was opened.
+    // So nothing is tried until the page has stayed on screen a moment; then the paused stream
+    // itself is tried, at a whisper. Let play, it goes on as usual. Refused, a call is on (other
+    // apps give way, calls don't), so it's tried again every few seconds until that's over.
+    var probeT = 0, probesTo = 0;
+    function probeSoon() {
+      clearTimeout(probeT);
+      probeT = setTimeout(function () { if (!document.hidden) { probesTo = Date.now() + 600000; probe(); } }, 1500);
+    }
+    function probe() {
+      clearTimeout(probeT); probeT = 0;
+      if (probing || !wanted || !interrupted || !cur.paused) return;
+      var el = cur, vol = el.volume, mine = interrupted;
+      probing = 1;
+      try { el.volume = WHISPER; } catch (e) { /* ignore */ }
+      var done = function () {
+        if (!probing) return;
+        probing = 0;
+        try { el.volume = vol; } catch (e) { /* ignore */ }
+        if (el !== cur || !wanted || interrupted !== mine) return;
+        if (!el.paused) { interrupted = 0; clearTimeout(intTimer); connect("resume"); }
+        else if (Date.now() < probesTo) probeT = setTimeout(probe, 5000);
+      };
+      var p;
+      try { p = el.play(); } catch (e) { done(); return; }
+      if (p && p.catch) p.catch(function () { done(); });
+      setTimeout(done, 700);
+    }
 
     keep.loop = true;
     keep.preload = "auto";
@@ -179,12 +242,14 @@
     function release(el) {
       if (el._feed) { el._feed.stop(); el._feed = null; }
       el._g0 = null;                   // (its side clock was for the stream it had: see openStream)
+      el._stepping = false;
       try { el.pause(); } catch (e) { /* ignore */ }
       el.removeAttribute("src");
       try { el.load(); } catch (e) { /* ignore */ }
       el.volume = 1;
       el.playbackRate = 1;
       el.preload = "none";
+      offStage(el, true);
     }
 
     function audible(el) { return !!el.getAttribute("src") && el.src !== keep.src && !el.paused && !el.ended && el.readyState >= 2; }
@@ -277,6 +342,18 @@
       return now - srv.off - srv.clock + z;
     }
     var synced = false, nudging = false;
+    // Safari, and every browser on an iPhone or iPad (Safari underneath). Its playhead is read in
+    // coarse steps and each small jump or change of speed is heard there, so once in step it's
+    // left alone until it's off by seconds, or everyone jumps (a skip: lastCut)
+    var SAFARI = QUIET_IDLE || (function () {
+      var u = navigator.userAgent; return /Safari\//.test(u) && !/Chrome\/|Chromium|CriOS|FxiOS|EdgiOS|Edg\/|OPR\/|Android/.test(u);
+    })();
+    var SAFARI_HOLD = 3, cutAtJump = 0;
+    function lastCut() {
+      var y = srv.sync, now = Date.now() / 1000, at = 0;
+      if (y) for (var i = 0; i < y.cuts.length; i++) if (y.cuts[i].at + srv.off <= now) at = Math.max(at, y.cuts[i].at);
+      return at;
+    }
     function syncing() { return !!srv.sync && srv.clock != null && streamPos(cur) != null; }
     // ---- Firefox (Gecko) ----
     // Its playhead can't be read or steered as Chrome's and Safari's can, and this sync made
@@ -318,6 +395,7 @@
       if (!audible(el)) return;
       var sp = streamPos(el);
       if (sp == null) { synced = false; return; }
+      if (el._stepping || (SAFARI && el._g0 != null && el.seeking && performance.now() - (el._sought || 0) < 2000)) return;   // (see stepIn; a jump whose sound is still to come in)
       var t = syncTarget(), now = performance.now(), g = null;
       if (GECKO && !(g = geckoPos(el, sp, now))) return;
       if (g) sp = g.sp;
@@ -332,12 +410,19 @@
         el._learnt = true;
         if (Math.abs(err) < (g ? 0.15 : 0.5)) el._lead = clamp((el._lead || 0) - err, -0.1, 0.4);
       }
+      if (SAFARI && synced && Math.abs(err) <= SAFARI_HOLD && lastCut() === cutAtJump) return;
       if (Math.abs(err) > 0.06) {
         // off by more than a hair (just started, a cut, back from a stall): jump there, if it's
         // in hand. (Not in hand: what everyone hears now never came here, or a relay sends
         // too little; it plays on by itself.)
+        // (what's in hand is on the player's own clock. Safari counts plain Opus from 0: taken as
+        // the stream's own time, nothing was ever in hand there, so an iPhone stayed ~4 s behind
+        // everyone, and after a skip it played the old song to its end. Not Firefox: there a jump
+        // in a plain stream hangs, silent, for ~14 s)
+        var tt = t - (el._feed || onClock(el) || GECKO ? 0 : el._g0);
         var b = el.buffered;
-        if (b.length && t >= b.start(0) && t <= bufferedEnd(el) - 0.5) {
+        if (b.length && tt >= b.start(0) && tt <= bufferedEnd(el) - 0.5) {
+          cutAtJump = lastCut();
           setPos(el, t + (el._lead != null ? el._lead : el._feed ? 0.03 : seekLead));
           el._sought = now; el._learnt = false;
           if (!synced) emit("synced", { by: err });
@@ -347,6 +432,7 @@
         return;
       }
       synced = true;
+      if (SAFARI) { cutAtJump = lastCut(); return; }
       if (g) return;                                         // (Firefox never changes speed: see geckoPos)
       // a few hundredths off (the devices' sound clocks run a hair apart): 0.2% faster or
       // slower until it's back (a pitch change of 3 cents, too small to hear: a semitone is 100)
@@ -715,8 +801,11 @@
       return Math.min(14, 32768 / bps * 1.08 + 0.6);
     }
 
-    function startKeep() { if (keep.paused) { var p = keep.play(); if (p && p.catch) p.catch(function () {}); } }
-    function stopKeep() { if (!keep.paused) keep.pause(); }
+    // (Safari starts it again by itself too, on coming back to the page)
+    var keepOn = false;
+    keep.addEventListener("play", function () { if (!keepOn) keep.pause(); });
+    function startKeep() { keepOn = true; if (keep.paused) { offStage(keep, false); var p = keep.play(); if (p && p.catch) p.catch(function () {}); } }
+    function stopKeep() { keepOn = false; if (!keep.paused) keep.pause(); offStage(keep, true); }
 
     // iOS needs each element started once inside a tap; Chrome doesn't care.
     function unlock() {
@@ -745,6 +834,12 @@
     }
 
     function connect(reason) {
+      // paused by the phone: it waits for the phone to give the sound back, or for the listener
+      // to come back or press play ("resume"). The line returning during a call (mobile data
+      // often stops for one) started a try that the call refused, and Android then never gave
+      // the sound back; and while another app played, the radio would have started over it.
+      if (interrupted && reason !== "resume") return;
+      lastTryAt = Date.now(); tryAway = document.hidden;
       if (weak.op) { clearInterval(weak.jt); weak.jt = 0; if (weak.op !== cur) release(weak.op); weak.op = null; }
       interrupted = 0; clearTimeout(intTimer);
       var my = ++gen;
@@ -915,6 +1010,33 @@
       }, 30);
     }
 
+    // Opus in Safari, coming in: from its burst's start into step with everyone, under the tuning
+    // sound. Only once the stream moves: a seek made while it's starting (or muted, not heard
+    // yet) is dropped by Safari, which then says it's seeking for good.
+    function stepIn(my, el) {
+      var s0 = performance.now(), sought = 0, c0 = el.currentTime;
+      var w = setInterval(function () {
+        var now = performance.now(), sp = streamPos(el);
+        var over = my !== gen || cur !== el || !wanted || interrupted;
+        if (!over && sp != null && srv.sync && now - s0 < 6000) {
+          if (el.seeking ? sought && now - sought < 2000 : el.currentTime < (sought ? el._seekCt : c0) + 0.03) return;
+          if (el.seeking || Math.abs(sp - syncTarget()) > 0.2) {
+            // (a slow line: that moment may not be here yet. A jump there sat silent until it was,
+            // 11 s once; so the music plays on from where it is, and the sync jumps once it can)
+            if (syncTarget() - el._g0 <= bufferedEnd(el) - 0.5) {
+              setPos(el, syncTarget() + seekLead);
+              sought = el._sought = now; el._learnt = true;
+              return;
+            }
+            if (now - s0 < 1000) return;
+          }
+        }
+        clearInterval(w);
+        el._stepping = false;
+        if (!over) { cutAtJump = lastCut(); emit("state", "live"); }
+      }, 20);
+    }
+
     function promote(my, el, old) {
       if (my !== gen || !wanted) { release(el); return; }
       if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; fadeEnd = null; }
@@ -923,6 +1045,9 @@
       clearInterval(volTimer); volTimer = 0;
       el.muted = ducked && !canFade;
       el.volume = ducked ? (canFade ? WHISPER : 1) : fade ? 0 : (soft && canFade ? 0.15 : 1);   // (mid-skip: stays down)
+      // (Opus in Safari starts where its burst does, ~4 s behind everyone: see stepIn)
+      var aimed = SAFARI && !GECKO && !el._feed && el._g0 != null && !!srv.sync && srv.clock != null && !onClock(el) && syncTarget() - el._g0 > 0.3;
+      if (aimed) el._stepping = true;
       var p = el.play(), settled = false;
       // The phone may neither start the sound nor refuse it (during a phone call, some just
       // never answer). Waiting on that left the player stuck "connecting", and the next tap
@@ -946,7 +1071,7 @@
         stopKeep();
         starving = false;
         if (fade) crossfade(old, el); else release(old);
-        emit("state", "live");
+        if (aimed) stepIn(my, el); else emit("state", "live");
         emit("track");
       }).catch(function (err) {
         if (settled || my !== gen) return;
@@ -1092,8 +1217,9 @@
     // with the one playing to the hundredth of a second and crossfaded in (as a skip lands):
     // no jump, no gap. (MP3, or a browser without that clock: a plain crossfade.)
     // Only while the listener has HQ chosen; picking Saver or HQ by hand turns it off.
+    var IPHONE_START = 0.05;         // from play() on a paused stream to its sound, on iPhones
     var weak = {
-      low: startLow, stalls: [], last: 0, downAt: 0, upAt: 0, need: startLow ? 20000 : 10000, flaps: 0, op: null, jt: 0,
+      low: startLow, stalls: [], last: 0, downAt: 0, upAt: 0, need: startLow ? 20000 : 10000, flaps: 0, op: null, jt: 0, drop: null,
       busy: function () { return !wanted || connecting || held || !!rushTimer || !!weak.op || !audible(cur); },
       stalled: function (ms) {
         var now = Date.now();
@@ -1147,10 +1273,18 @@
       openStream(op, streamUrl());
       var my = gen, t0 = Date.now(), ok = 0;
       weak.op = op;
+      var begun = false, aim = null, aimAt = 0, ahead1 = 0.6, going = 0;
       var p = op.play();
-      if (p && p.catch) p.catch(function () { if (weak.op === op) fail(); });
+      if (p && p.catch) p.then(function () { begun = true; }).catch(function () { if (weak.op === op) fail(); });
       function fail() { clearInterval(weak.jt); weak.jt = 0; weak.op = null; if (op !== cur) release(op); if (my === gen && wanted) connect("quality"); }
+      // the phone paused the radio (see interrupt): let go of the new stream
+      weak.drop = function () {
+        weak.drop = null;
+        if (weak.op !== op || op === cur) return;
+        clearInterval(weak.jt); weak.jt = 0; weak.op = null; release(op);
+      };
       function swap() {
+        weak.drop = null;
         clearInterval(weak.jt); weak.jt = 0; weak.op = null;
         var old = cur;
         cur = op; nxt = old;
@@ -1183,7 +1317,40 @@
           while (nowS - hist[0][0] > 1) hist.shift();
           var mc = -1e9, mo = -1e9;
           hist.forEach(function (x) { mc = Math.max(mc, x[1]); mo = Math.max(mo, x[2]); });
-          var to = mc + nowS - (srv.clock + srv.off + op._g0);         // (op's time for what's playing)
+          // (op's time for what's playing. The skips so far are put back: the readings are less
+          // them, the stream isn't. Without that it waited as long as all of them together, minutes,
+          // and the switch never came)
+          var to = mc + nowS + cutsBefore(streamPos(cur)) - (srv.clock + srv.off + op._g0);
+          if (!canFade) {
+            // (iPhones: there's no whisper there, only muted, and muted, Safari never finishes a
+            // seek: the new stream hung until the 15 s were up, then the player reconnected and
+            // the music jumped. Paused is silent too, and then a seek is done at once. So: paused,
+            // put a little ahead of the music, and started the moment the music gets there)
+            if (!begun || going) return;
+            if (!op.paused) { op.pause(); return; }
+            if (nowS - hist[0][0] < 0.8) return;
+            if (to + ahead1 < 0.05) { t0 = Math.max(t0, Date.now() - to * 1000); return; }
+            if (aim == null) {
+              op.muted = false;
+              aim = to + ahead1; aimAt = Date.now();
+              try { op.currentTime = aim; } catch (e) { fail(); }
+              return;
+            }
+            var left = aim - to - IPHONE_START;                           // (s until it has to start)
+            if (op.seeking ? Date.now() - aimAt > 1500 : left < -0.03) { aim = null; ahead1 = Math.min(3, ahead1 * 2); return; }   // (missed it: further ahead)
+            if (op.seeking || left > 0.1) return;
+            going = setTimeout(function () {
+              if (my !== gen || weak.op !== op) return;
+              var pp = op.play();
+              if (pp && pp.catch) pp.catch(function () { if (weak.op === op) fail(); });
+              var s0 = performance.now(), w = setInterval(function () {
+                if (weak.op !== op) { clearInterval(w); return; }
+                if (op.currentTime > aim + 0.005) { clearInterval(w); swap(); }       // (heard: the old one goes)
+                else if (performance.now() - s0 > 1500) { clearInterval(w); fail(); }
+              }, 10);
+            }, Math.max(0, left * 1000));
+            return;
+          }
           function seekTo() {
             try { op.currentTime = to + seekLead; } catch (e) { fail(); return; }
             seekAt = Date.now(); hist = []; seekCt = op.currentTime;
@@ -1228,6 +1395,7 @@
     }
 
     function play() {
+      probing = 0; clearTimeout(probeT); probeT = 0;
       if (wanted) {                    // interrupted by the phone: back on air
         if (interrupted && !connecting) connect("resume");
         return;
@@ -1238,8 +1406,18 @@
       connect("start");
     }
 
+    // Next or Previous on a headset or the notification while the phone has paused it: back on
+    // air. On Android at a whisper first (see probe): if it's a call that has the sound, the
+    // phone refuses, and it's tried again until the call is over.
+    function heldPlayer() { return ANDROID_PHONE && cur.paused && !cur.error && cur.readyState >= 2 && !!cur.getAttribute("src") && cur.src !== keep.src; }
+    function back() {
+      if (!interrupted) return;
+      if (heldPlayer()) { probesTo = Date.now() + 600000; probe(); } else play();
+    }
+
     function stop() {
       wanted = false;
+      probing = 0; clearTimeout(probeT); probeT = 0;
       interrupted = 0; clearTimeout(intTimer);
       gen++;
       clearInterval(volTimer); volTimer = 0;
@@ -1264,7 +1442,8 @@
       if (document.hidden && wanted) {
         try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
       }
-      if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
+      if (document.visibilityState === "visible" && wanted && interrupted && heldPlayer()) probeSoon();
+      else if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
       else if (document.visibilityState === "visible" && wanted) unstick();
     });
     window.addEventListener("online", function () {
@@ -1279,6 +1458,7 @@
       on: on,
       play: play,
       stop: stop,
+      back: back,
       toggle: function () { if (wanted && !interrupted) stop(); else play(); },
       warm: warm,
       skip: function () { if (wanted && !CONFIG.CONTINUOUS_STREAM) connect("skip"); },
@@ -1298,6 +1478,7 @@
       // (another address is used now: a try still waiting on the old one starts over on it)
       moved: function () { if (connecting && stuckTry) { kicked = true; stuckTry(true); kicked = false; } },
       isPaused: function () { return !!interrupted || !audible(cur); },
+      isHeld: function () { return !!interrupted; },
       opus: function () { return useOpus; },
       // Seconds between a moment being due on the server and this listener hearing it:
       // this browser's buffer (smoothed, see the watchdog) less the stream's edge
