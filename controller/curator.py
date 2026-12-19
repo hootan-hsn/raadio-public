@@ -303,6 +303,17 @@ class Audience:
         except Exception as e:
             print(f"Audience: couldn't record {kind}: {e}")
 
+    def take_back(self, kind, track_id, ip):
+        """Forget the newest of these events (a like taken back while its song still plays)."""
+        try:
+            with self._conn() as c:
+                c.execute("""DELETE FROM audience_events WHERE rowid = (
+                                 SELECT MAX(rowid) FROM audience_events
+                                 WHERE kind = ? AND track_id = ? AND cc IS ? AND ts > ?)""",
+                          (kind, track_id, self._cc(ip) if ip else None, int(time.time()) - 7200))
+        except Exception as e:
+            print(f"Audience: couldn't take back {kind}: {e}")
+
     def _close_sessions(self, c, now, everything=False):
         """Write down sessions nobody has polled for a while (all of them when shutting down)."""
         for ip, (first, last, cc) in list(self.open.items()):

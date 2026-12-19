@@ -33,7 +33,10 @@ account needed to listen.
   an automatic drop to Saver on weak connections
 - **Clean sound:** every song is leveled to -14 LUFS (EBU R128) and otherwise left as uploaded
 - **Dislikes and likes** with per-device and per-address limits: enough dislikes skip a song,
-  and both move songs between tiers (star, 1, 0, -1, blocked)
+  and both move songs between tiers (star, 1, 0, -1, blocked). A dislike right after a like
+  only takes the like back: neither counts
+- **Covers:** now and then the display glitches, shows the song's own cover for a couple of seconds,
+  and glitches back
 - **Songs blend:** a song that ends on its own crossfades into the next over 5 s
 - **Studio for hosts:** scheduled shows, uploads, and live shows with several hosts
 - **Listener analytics:** busiest hours, people and session lengths per country, with no

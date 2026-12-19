@@ -2652,6 +2652,12 @@
     if (voting) return;
     if (Date.now() - lastSkipAt < SKIP_COOLDOWN_MS) { setStatus("Skipping…"); return; }
     if (!engine.isOn()) { setStatus("Press play to dislike"); return; }
+    // (liked a moment ago: the dislike only takes that back. No vote counts, and both keys come up)
+    if (likeKey.on()) {
+      voting = true;
+      likeKey.takeBack().then(function () { voting = false; });
+      return;
+    }
     if (voted) { setStatus("You disliked it — waiting for one more listener"); return; }
     voting = true;
     // answer the tap at once; the server's reply follows in a moment
@@ -2752,6 +2758,111 @@
     if (e.key === "MediaTrackNext" || e.key === "n" || e.key === "N") { e.preventDefault(); voteSkip("key"); }
     else if (e.key === "MediaPlayPause" || (e.key === " " && tag !== "BUTTON") || e.key === "k") { e.preventDefault(); engine.toggle(); }
   });
+
+  /* ---------------- The song's cover on the display ----------------
+     Now and then the display glitches, shows the cover for a couple of seconds and glitches
+     back. The glitch: copies of the display, cut into bands, jump sideways inside it (the panel
+     itself doesn't move, and nothing shows past its edges). Over the glass's rounded rim a
+     band is stretched outward, as the curve bends what's under it. */
+  var coverMoment = null;            // (the song's cover, just in, or null with a new song: see below)
+  (function coverOnDisplay() {
+    var plate = document.querySelector(".face--front .plate");
+    var glitching = false;
+    var RIM_STRETCH = 1.6;   // (how much the rim magnifies: ~8 px of display under ~12 px of curve)
+    // (halfway: called once in the middle of it, to change what's on the display behind the bands)
+    function glitch(strong, halfway) {
+      if (!plate || perf.reducedMotion || glitching || document.hidden) return false;
+      glitching = true;
+      var n = strong ? 7 : 5, bands = [], i;
+      // the rim's width: where the glass starts to curve (as the 3D glass draws it)
+      var radius = parseFloat(getComputedStyle(plate).borderTopLeftRadius) || 20, rim = Math.max(8, Math.min(radius * 0.6, 12));
+      function piece(side) {
+        var c = plate.cloneNode(true);
+        Array.prototype.forEach.call(c.querySelectorAll("[id]"), function (e) { e.removeAttribute("id"); });
+        Array.prototype.forEach.call(c.querySelectorAll("canvas.glass-gl, .plate-slice"), function (e) { e.remove(); });
+        c.removeAttribute("aria-label"); c.removeAttribute("role");
+        c.className = "plate";
+        // (a frame that shows one strip of the band: the flat face, or the rim on one side)
+        var f = document.createElement("div");
+        f.className = "plate-slice plate-slice--" + side;
+        f.setAttribute("aria-hidden", "true"); f.setAttribute("inert", "");
+        f.appendChild(c);
+        plate.appendChild(f);
+        return { side: side, frame: f, el: c };
+      }
+      for (i = 0; i < n; i++) bands.push([piece("face"), piece("left"), piece("right")]);
+      plate.classList.add("is-rgb");
+      var t0 = performance.now(), dur = strong ? 1300 : 750;
+      (function frame() {
+        var w = plate.clientWidth, h = plate.clientHeight;
+        bands.forEach(function (b) {
+          var gone = Math.random() < 0.2;
+          var top = Math.random() * 92, tall = 2 + Math.random() * (strong ? 30 : 20), far = strong ? 90 : 56;
+          var dx = (Math.random() - 0.5) * far, skew = (Math.random() - 0.5) * 24;
+          var bottom = Math.min(100, top + tall);
+          // (sideways, and slanted about the display's middle as before)
+          var moved = "translateX(" + dx.toFixed(1) + "px) translateY(" + (h / 2).toFixed(1) + "px) skewX(" + skew.toFixed(1) + "deg) translateY(" + (-h / 2).toFixed(1) + "px)";
+          b.forEach(function (p) {
+            p.frame.style.visibility = gone ? "hidden" : "";
+            if (gone) return;
+            var l = p.side === "right" ? w - rim : 0, r = p.side === "left" ? w - rim : 0, at = 0;
+            if (p.side === "face") { l = rim; r = rim; }
+            p.frame.style.clipPath = "inset(" + top.toFixed(1) + "% " + r.toFixed(1) + "px " + (100 - bottom).toFixed(1) + "% " + l.toFixed(1) + "px)";
+            // the rim: stretched outward from where the curve begins
+            if (p.side !== "face") at = p.side === "left" ? rim : w - rim;
+            p.el.style.transform = p.side === "face" ? moved
+              : "translateX(" + at.toFixed(1) + "px) scaleX(" + RIM_STRETCH + ") translateX(" + (-at).toFixed(1) + "px) " + moved;
+          });
+        });
+        if (halfway && performance.now() - t0 > dur / 2) { halfway(); halfway = null; }
+        // (the display itself stays put: only what's on it glitches, clipped to its edges)
+        if (performance.now() - t0 < dur) setTimeout(frame, 45 + Math.random() * 45);
+        else {
+          bands.forEach(function (b) { b.forEach(function (p) { p.frame.remove(); }); });
+          plate.classList.remove("is-rgb"); glitching = false;
+        }
+      })();
+      return true;
+    }
+
+    // Now and then, the song's own cover: the display glitches as if the line had dropped, the
+    // cover is there for a couple of seconds, and another glitch brings the display back. For
+    // about half the songs that have one, once, somewhere in the song's first minute or so.
+    // Not while the display is being read or written on (the live chat).
+    var COVER_CHANCE = 0.5, COVER_MS = 2600, coverEl = null, coverTimer = 0, coverNow = null;
+    function coverGone() { if (coverEl) coverEl.remove(); coverEl = null; }
+    function coverFits() {
+      return state === "live" && !flipped && !turning && !document.hidden && !coverEl &&
+        !document.querySelector("dialog[open]") && !plate.querySelector("#plate-chat:not([hidden])");
+    }
+    function showCover(c) {
+      if (!plate || !c || !c.art || !coverFits()) return false;
+      return glitch(true, function () {
+        if (coverNow !== c) return;
+        coverEl = document.createElement("div");
+        coverEl.className = "plate-cover";
+        coverEl.setAttribute("aria-hidden", "true");
+        ["plate-cover-back", ""].forEach(function (k) {
+          var im = new Image();
+          im.alt = ""; im.className = k; im.src = c.art;
+          coverEl.appendChild(im);
+        });
+        plate.insertBefore(coverEl, plate.querySelector(".plate-slice"));     // (the bands go over it)
+        coverTimer = setTimeout(function () { if (!glitch(true, coverGone)) coverGone(); }, COVER_MS);
+      });
+    }
+    coverMoment = function (c) {
+      clearTimeout(coverTimer);
+      coverNow = c;
+      if (!c) { coverGone(); return; }
+      if (Math.random() >= COVER_CHANCE) return;
+      var tries = 0;
+      (function later(ms) {
+        coverTimer = setTimeout(function () { if (!showCover(c) && ++tries < 6) later(10000); }, ms);
+      })(12000 + Math.random() * 50000);
+    };
+    window.raadioCover = function () { clearTimeout(coverTimer); return showCover(coverNow); };   // (to see it at once)
+  })();
 
   /* ---------------- Wear: dirt and scratches where this listener taps ----------------
      Every press wears the key a little. A press leaves a faint fingerprint exactly where
@@ -3440,7 +3551,7 @@
     // window and the three keys. The flamingo is the site's own line-art bird (flamingoArt),
     // flapping and blinking; it's built when a card opens, once flamingoArt exists.
     // The keys and the skip votes use the radio's own thumb icons (#i-like, #i-dislike).
-    var KEY = { dis: [98, 117], play: [120, 117], like: [142, 117] };
+    var KEY = { like: [98, 117], play: [120, 117], dis: [142, 117] };
     function radio(o) {
       o = o || {};
       var bars = "";
@@ -3472,9 +3583,9 @@
         // wave window
         '<rect x="82" y="94" width="76" height="11" rx="5.5" class="gp-well"/>' + bars +
         // keys
-        '<g class="gpa-dis"><circle cx="98" cy="117" r="6.5" class="gp-key"/><use href="#i-dislike" x="94.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
+        '<g class="gpa-like"><circle cx="98" cy="117" r="6.5" class="gp-key"/><use href="#i-like" x="94.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
         '<g class="gpa-play"><circle cx="120" cy="117" r="9" class="gp-key gp-key--hero"/>' + (o.playIcon || '<path d="M117.4 113 L124.4 117 L117.4 121 Z" class="gp-keyicon"/>') + '</g>' +
-        '<g class="gpa-like"><circle cx="142" cy="117" r="6.5" class="gp-key"/><use href="#i-like" x="138.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
+        '<g class="gpa-dis"><circle cx="142" cy="117" r="6.5" class="gp-key"/><use href="#i-dislike" x="138.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
         (o.extra || "") + "</g>";
     }
     function lcd(text, cls, at) { return '<text x="83.5" y="54" class="gp-lcd ' + (cls || "") + '"' + (at != null ? ' style="--at:' + at + '"' : "") + ">" + text + "</text>"; }
@@ -3508,7 +3619,7 @@
           finger(KEY.dis[0] + 2, KEY.dis[1] + 2, "gpa-tap3"),
         // keep it on air: thumbs-up takes a skip vote back, hearts rise
         radio({ screen: lcd("2 DISLIKES", "gpa-off", 0.3) + lcd("1 DISLIKE", "gpa-on", 0.3) }) +
-          at(150, 98, '<g class="gpa-rise" style="--at:0.24">' + HEART + "</g>") + at(162, 92, '<g class="gpa-rise" style="--at:0.32">' + HEART + "</g>") + at(140, 88, '<g class="gpa-rise" style="--at:0.4">' + HEART + "</g>") +
+          at(80, 98, '<g class="gpa-rise" style="--at:0.24">' + HEART + "</g>") + at(68, 92, '<g class="gpa-rise" style="--at:0.32">' + HEART + "</g>") + at(90, 88, '<g class="gpa-rise" style="--at:0.4">' + HEART + "</g>") +
           finger(KEY.like[0] + 2, KEY.like[1] + 2, "gpa-tap", 0.2),
         // HQ or Saver: the signal falls, HQ turns Saver, then back
         radio({ chips: '<g class="gpa-off" style="--at:0.3"><rect x="125" y="33.2" width="9" height="5.6" rx="1.6" class="gp-chip"/><text x="129.5" y="37.3" text-anchor="middle" class="gp-chiptext">HQ</text></g>' +
@@ -3546,7 +3657,7 @@
       en: [
         ["One tap starts the live stream; tap again to stop.", "Everyone hears the same song at the same moment, like a real radio.", "The display says On air while you're connected, and Tuning while it catches up."],
         ["Thumbs-down is your dislike: it counts toward skipping the song for everyone.", "When enough listeners dislike it, the song ends early and the next one starts.", "Disliked songs move down a tier and come round less often; disliked a lot, they're blocked."],
-        ["Thumbs-up takes back a dislike.", "It's how listeners shape the station together."],
+        ["Thumbs-up takes back a dislike, and thumbs-down takes back a like: then neither counts.", "It's how listeners shape the station together."],
         ["HQ plays the full-quality sound.", "Saver uses much less data, good on mobile data.", "On a weak connection it drops to Saver by itself, and goes back to HQ once it's steady."],
         ["While it plays, hold Play for 3 seconds: the display shows Saving.", "The last 3 hours stay on your phone.", "If the connection drops, the display shows Tape and it plays on from what it saved, then goes back to live by itself. Hold again to stop."],
         ["Now and then a flamingo flies by and lands on the radio.", "Tap it and write a short note: it carries it off and writes it in the sky for everyone listening.", "Notes are checked before they fly."],
@@ -3555,7 +3666,7 @@
       fa: [
         ["با یک ضربه پخش زنده شروع می‌شود؛ دوباره بزنید تا متوقف شود.", "همه در یک لحظه یک آهنگ را می‌شنوند، مثل یک رادیوی واقعی.", "تا وقتی وصل هستید نمایشگر «روی آنتن» را نشان می‌دهد."],
         ["انگشت رو به پایین یعنی نپسندیدن: برای رد کردن آهنگ برای همه حساب می‌شود.", "وقتی نپسندیدن‌ها کافی شود، آهنگ زودتر تمام می‌شود و آهنگ بعدی شروع می‌شود.", "آهنگ‌هایی که زیاد رد می‌شوند کمتر پخش می‌شوند."],
-        ["انگشت رو به بالا یک نپسندیدن را پس می‌گیرد.", "شنونده‌ها این‌طور با هم ایستگاه را می‌سازند."],
+        ["انگشت رو به بالا یک نپسندیدن را پس می‌گیرد و انگشت رو به پایین یک پسند را؛ آن وقت هیچ‌کدام حساب نمی‌شود.", "شنونده‌ها این‌طور با هم ایستگاه را می‌سازند."],
         ["HQ صدا را با کیفیت کامل پخش می‌کند.", "کم‌مصرف داده‌ی خیلی کمتری مصرف می‌کند؛ برای اینترنت موبایل مناسب است.", "با اتصال ضعیف خودش کم‌مصرف می‌شود و وقتی اتصال پایدار شد به HQ برمی‌گردد."],
         ["هنگام پخش، دکمه‌ی پخش را ۳ ثانیه نگه دارید؛ نمایشگر «در حال ذخیره» را نشان می‌دهد.", "سه ساعت آخر روی گوشی‌تان می‌ماند.", "اگر اتصال قطع شود، نمایشگر «نوار» را نشان می‌دهد و از همان ذخیره پخش می‌کند، بعد خودش به پخش زنده برمی‌گردد. برای توقف دوباره نگه دارید."],
         ["گاهی فلامینگویی می‌آید و روی رادیو می‌نشیند.", "رویش بزنید و یادداشت کوتاهی بنویسید؛ آن را می‌برد و برای همه‌ی شنونده‌ها در آسمان می‌نویسد.", "یادداشت‌ها پیش از پرواز بررسی می‌شوند."],
@@ -4165,6 +4276,7 @@
     if (songCover.title === title && songCover.url === url) return;
     var mine = { title: title, url: url, art: null }, old = songCover;
     songCover = mine;
+    if (coverMoment) coverMoment(null);
     if (old.art) setTimeout(function () { URL.revokeObjectURL(old.art); }, 60000);   // (the lock screen may still show it)
     if (!url || !window.fetch) return;
     fetch(url).then(function (r) { if (!r.ok) throw new Error("no cover"); return r.blob(); }).then(function (b) {
@@ -4182,6 +4294,7 @@
           mine.small = sm.toDataURL("image/png");
           mine.art = URL.createObjectURL(png);
           if (nameOf(ui.songName) === title) { metaWant = null; updateMeta(title, nameOf(ui.artistName)); }
+          if (coverMoment) coverMoment(mine);
         }, "image/png");
       };
       im.onerror = function () { URL.revokeObjectURL(u); };
@@ -4216,14 +4329,16 @@
 
   /* ---------------- Like (the thumbs-up key) ----------------
      The reverse of a dislike: it takes back one vote waiting to skip the song, and makes
-     the song come round more often (see rank.py). A listener's like counts once a day. */
+     the song come round more often (see rank.py). A listener's like counts once a day. The
+     dislike key takes a like back the same way: then neither counts (see voteSkip). */
   var likeKey = (function () {
-    var btn = $("save-btn"), track = null, busy = false, likedId = null;
+    var btn = $("save-btn"), track = null, busy = false, likedId = null, sending = null;
+    function look(on) { btn.classList.toggle("is-liked", on); btn.setAttribute("aria-pressed", on ? "true" : "false"); }
     function update(d) {
       var ok = d && typeof d.id === "number" && !d.show;
       if (ok && (!track || track.id !== d.id)) {
         track = { id: d.id, title: d.title || "" };
-        if (likedId !== d.id) { btn.setAttribute("aria-pressed", "false"); btn.classList.remove("is-liked"); }
+        if (likedId !== d.id) look(false);
       }
       btn.hidden = !ok;
     }
@@ -4233,21 +4348,44 @@
       if (likedId === track.id) { setStatus("You liked this one"); return; }
       var t = track;
       busy = true;
-      btn.classList.add("is-busy", "is-liked");
-      btn.setAttribute("aria-pressed", "true");
-      postJSON(hosts.current() + CONFIG.SKIP_PATH + "?up=1&d=" + encodeURIComponent(deviceId()) + heardParam(), 4000).then(function (data) {
+      btn.classList.add("is-busy");
+      look(true);
+      sending = postJSON(hosts.current() + CONFIG.SKIP_PATH + "?up=1&d=" + encodeURIComponent(deviceId()) + heardParam(), 4000).then(function (data) {
         setStatus(data.message || "Liked");
         if (data.liked) {
           likedId = t.id;
+          resetVote();                             // (a dislike of mine is taken back: its key comes up)
           log.add("ok", data.rescued ? "Thumbs-up: took back a dislike" : "Thumbs-up");
           nowPlaying.poll();                       // (the vote count may have gone down)
-        } else { btn.classList.remove("is-liked"); btn.setAttribute("aria-pressed", "false"); }
+        } else look(false);
       }).catch(function () {
-        btn.classList.remove("is-liked"); btn.setAttribute("aria-pressed", "false");
+        look(false);
         setStatus(navigator.onLine ? "Couldn't send the like" : "You're offline");
       }).then(function () { busy = false; btn.classList.remove("is-busy"); });
     });
-    return { update: update };
+    // the dislike key after a like: the like goes, and no dislike is sent in its place
+    function takeBack() {
+      return (busy ? sending : Promise.resolve()).then(function () {
+        var t = track;
+        if (!t || likedId !== t.id) return;        // (the like didn't go through: nothing to take back)
+        busy = true;
+        look(false);
+        ui.skipBtn.classList.add("is-busy");
+        return postJSON(hosts.current() + CONFIG.SKIP_PATH + "?undo=1&d=" + encodeURIComponent(deviceId()) + heardParam(), 4000).then(function (data) {
+          setStatus(data.message || "Like taken back");
+          if (data.undone) {
+            likedId = null;
+            resetVote();
+            log.add("ok", "Thumbs-down: took back the like, no vote counted");
+            nowPlaying.poll();
+          } else if (track === t) look(true);
+        }).catch(function () {
+          if (track === t) look(true);
+          setStatus(navigator.onLine ? "Couldn't take back the like" : "You're offline");
+        }).then(function () { busy = false; ui.skipBtn.classList.remove("is-busy"); });
+      });
+    }
+    return { update: update, takeBack: takeBack, on: function () { return !!track && (busy || likedId === track.id); } };
   })();
 
   // Live title from the backend; a new track id also frees the vote button
@@ -9108,7 +9246,7 @@
       var el = document.createElement("div");
       el.className = "wave-float";
       el.setAttribute("aria-hidden", "true");
-      el.innerHTML = '<img src="icons/flamingo.svg" alt="" draggable="false">';
+      el.innerHTML = '<img src="icons/flamingo-float.svg" alt="" draggable="false">';
       wave.appendChild(el);
       floatie = el;
       el._poke = null;
@@ -9159,8 +9297,8 @@
       }
       requestAnimationFrame(frame);
     }
-    // a tap on it pokes it into the water: a splash and rings where it went under (the bars are
-    // drawn over it, so the window takes the tap and looks whether it was on the flamingo)
+    // a tap on it pokes it into the water: a splash and rings where it went under (it
+    // takes no taps itself: the window takes them and looks whether it was on the flamingo)
     (function () {
       var wave = document.querySelector(".face--front .wave");
       if (!wave) return;
@@ -10547,8 +10685,8 @@
         out.push({ id: id, poly: [[gx - 18, top], [gx + 18, top], on(b, rb, b.cx > gx ? -150 : -30), on(b, rb, b.cx > gx ? 160 : 20), on(a, ra, a.cx < gx ? 25 : 155), on(a, ra, a.cx < gx ? -35 : -145)],
                    spokes: 15, gap: 5, loose: false, spider: false });
       }
-      between(skip, play, "bl");
-      between(play, save, "br");
+      between(save, play, "bl");
+      between(play, skip, "br");
       // a small one in the top corner of the radio
       out.push({ id: "tl", poly: [[5, 5], [Math.min(92, W * 0.24), 4], [6, 74]], spokes: 13, gap: 5.2, loose: true, spider: false });
       return out;

@@ -160,8 +160,8 @@
         out.push({ id: id, poly: [[gx - 18, top], [gx + 18, top], on(b, rb, b.cx > gx ? -150 : -30), on(b, rb, b.cx > gx ? 160 : 20), on(a, ra, a.cx < gx ? 25 : 155), on(a, ra, a.cx < gx ? -35 : -145)],
                    spokes: 15, gap: 5, loose: false, spider: false });
       }
-      between(skip, play, "bl");
-      between(play, save, "br");
+      between(save, play, "bl");
+      between(play, skip, "br");
       // a small one in the top corner of the radio
       out.push({ id: "tl", poly: [[5, 5], [Math.min(92, W * 0.24), 4], [6, 74]], spokes: 13, gap: 5.2, loose: true, spider: false });
       return out;

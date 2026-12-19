@@ -351,7 +351,7 @@
     // window and the three keys. The flamingo is the site's own line-art bird (flamingoArt),
     // flapping and blinking; it's built when a card opens, once flamingoArt exists.
     // The keys and the skip votes use the radio's own thumb icons (#i-like, #i-dislike).
-    var KEY = { dis: [98, 117], play: [120, 117], like: [142, 117] };
+    var KEY = { like: [98, 117], play: [120, 117], dis: [142, 117] };
     function radio(o) {
       o = o || {};
       var bars = "";
@@ -383,9 +383,9 @@
         // wave window
         '<rect x="82" y="94" width="76" height="11" rx="5.5" class="gp-well"/>' + bars +
         // keys
-        '<g class="gpa-dis"><circle cx="98" cy="117" r="6.5" class="gp-key"/><use href="#i-dislike" x="94.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
+        '<g class="gpa-like"><circle cx="98" cy="117" r="6.5" class="gp-key"/><use href="#i-like" x="94.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
         '<g class="gpa-play"><circle cx="120" cy="117" r="9" class="gp-key gp-key--hero"/>' + (o.playIcon || '<path d="M117.4 113 L124.4 117 L117.4 121 Z" class="gp-keyicon"/>') + '</g>' +
-        '<g class="gpa-like"><circle cx="142" cy="117" r="6.5" class="gp-key"/><use href="#i-like" x="138.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
+        '<g class="gpa-dis"><circle cx="142" cy="117" r="6.5" class="gp-key"/><use href="#i-dislike" x="138.2" y="113.2" width="7.6" height="7.6" class="gp-thumb"/></g>' +
         (o.extra || "") + "</g>";
     }
     function lcd(text, cls, at) { return '<text x="83.5" y="54" class="gp-lcd ' + (cls || "") + '"' + (at != null ? ' style="--at:' + at + '"' : "") + ">" + text + "</text>"; }
@@ -419,7 +419,7 @@
           finger(KEY.dis[0] + 2, KEY.dis[1] + 2, "gpa-tap3"),
         // keep it on air: thumbs-up takes a skip vote back, hearts rise
         radio({ screen: lcd("2 DISLIKES", "gpa-off", 0.3) + lcd("1 DISLIKE", "gpa-on", 0.3) }) +
-          at(150, 98, '<g class="gpa-rise" style="--at:0.24">' + HEART + "</g>") + at(162, 92, '<g class="gpa-rise" style="--at:0.32">' + HEART + "</g>") + at(140, 88, '<g class="gpa-rise" style="--at:0.4">' + HEART + "</g>") +
+          at(80, 98, '<g class="gpa-rise" style="--at:0.24">' + HEART + "</g>") + at(68, 92, '<g class="gpa-rise" style="--at:0.32">' + HEART + "</g>") + at(90, 88, '<g class="gpa-rise" style="--at:0.4">' + HEART + "</g>") +
           finger(KEY.like[0] + 2, KEY.like[1] + 2, "gpa-tap", 0.2),
         // HQ or Saver: the signal falls, HQ turns Saver, then back
         radio({ chips: '<g class="gpa-off" style="--at:0.3"><rect x="125" y="33.2" width="9" height="5.6" rx="1.6" class="gp-chip"/><text x="129.5" y="37.3" text-anchor="middle" class="gp-chiptext">HQ</text></g>' +
@@ -457,7 +457,7 @@
       en: [
         ["One tap starts the live stream; tap again to stop.", "Everyone hears the same song at the same moment, like a real radio.", "The display says On air while you're connected, and Tuning while it catches up."],
         ["Thumbs-down is your dislike: it counts toward skipping the song for everyone.", "When enough listeners dislike it, the song ends early and the next one starts.", "Disliked songs move down a tier and come round less often; disliked a lot, they're blocked."],
-        ["Thumbs-up takes back a dislike.", "It's how listeners shape the station together."],
+        ["Thumbs-up takes back a dislike, and thumbs-down takes back a like: then neither counts.", "It's how listeners shape the station together."],
         ["HQ plays the full-quality sound.", "Saver uses much less data, good on mobile data.", "On a weak connection it drops to Saver by itself, and goes back to HQ once it's steady."],
         ["While it plays, hold Play for 3 seconds: the display shows Saving.", "The last 3 hours stay on your phone.", "If the connection drops, the display shows Tape and it plays on from what it saved, then goes back to live by itself. Hold again to stop."],
         ["Now and then a flamingo flies by and lands on the radio.", "Tap it and write a short note: it carries it off and writes it in the sky for everyone listening.", "Notes are checked before they fly."],
@@ -466,7 +466,7 @@
       fa: [
         ["با یک ضربه پخش زنده شروع می‌شود؛ دوباره بزنید تا متوقف شود.", "همه در یک لحظه یک آهنگ را می‌شنوند، مثل یک رادیوی واقعی.", "تا وقتی وصل هستید نمایشگر «روی آنتن» را نشان می‌دهد."],
         ["انگشت رو به پایین یعنی نپسندیدن: برای رد کردن آهنگ برای همه حساب می‌شود.", "وقتی نپسندیدن‌ها کافی شود، آهنگ زودتر تمام می‌شود و آهنگ بعدی شروع می‌شود.", "آهنگ‌هایی که زیاد رد می‌شوند کمتر پخش می‌شوند."],
-        ["انگشت رو به بالا یک نپسندیدن را پس می‌گیرد.", "شنونده‌ها این‌طور با هم ایستگاه را می‌سازند."],
+        ["انگشت رو به بالا یک نپسندیدن را پس می‌گیرد و انگشت رو به پایین یک پسند را؛ آن وقت هیچ‌کدام حساب نمی‌شود.", "شنونده‌ها این‌طور با هم ایستگاه را می‌سازند."],
         ["HQ صدا را با کیفیت کامل پخش می‌کند.", "کم‌مصرف داده‌ی خیلی کمتری مصرف می‌کند؛ برای اینترنت موبایل مناسب است.", "با اتصال ضعیف خودش کم‌مصرف می‌شود و وقتی اتصال پایدار شد به HQ برمی‌گردد."],
         ["هنگام پخش، دکمه‌ی پخش را ۳ ثانیه نگه دارید؛ نمایشگر «در حال ذخیره» را نشان می‌دهد.", "سه ساعت آخر روی گوشی‌تان می‌ماند.", "اگر اتصال قطع شود، نمایشگر «نوار» را نشان می‌دهد و از همان ذخیره پخش می‌کند، بعد خودش به پخش زنده برمی‌گردد. برای توقف دوباره نگه دارید."],
         ["گاهی فلامینگویی می‌آید و روی رادیو می‌نشیند.", "رویش بزنید و یادداشت کوتاهی بنویسید؛ آن را می‌برد و برای همه‌ی شنونده‌ها در آسمان می‌نویسد.", "یادداشت‌ها پیش از پرواز بررسی می‌شوند."],
@@ -1076,6 +1076,7 @@
     if (songCover.title === title && songCover.url === url) return;
     var mine = { title: title, url: url, art: null }, old = songCover;
     songCover = mine;
+    if (coverMoment) coverMoment(null);
     if (old.art) setTimeout(function () { URL.revokeObjectURL(old.art); }, 60000);   // (the lock screen may still show it)
     if (!url || !window.fetch) return;
     fetch(url).then(function (r) { if (!r.ok) throw new Error("no cover"); return r.blob(); }).then(function (b) {
@@ -1093,6 +1094,7 @@
           mine.small = sm.toDataURL("image/png");
           mine.art = URL.createObjectURL(png);
           if (nameOf(ui.songName) === title) { metaWant = null; updateMeta(title, nameOf(ui.artistName)); }
+          if (coverMoment) coverMoment(mine);
         }, "image/png");
       };
       im.onerror = function () { URL.revokeObjectURL(u); };

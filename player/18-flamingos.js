@@ -797,7 +797,7 @@
       var el = document.createElement("div");
       el.className = "wave-float";
       el.setAttribute("aria-hidden", "true");
-      el.innerHTML = '<img src="icons/flamingo.svg" alt="" draggable="false">';
+      el.innerHTML = '<img src="icons/flamingo-float.svg" alt="" draggable="false">';
       wave.appendChild(el);
       floatie = el;
       el._poke = null;
@@ -848,8 +848,8 @@
       }
       requestAnimationFrame(frame);
     }
-    // a tap on it pokes it into the water: a splash and rings where it went under (the bars are
-    // drawn over it, so the window takes the tap and looks whether it was on the flamingo)
+    // a tap on it pokes it into the water: a splash and rings where it went under (it
+    // takes no taps itself: the window takes them and looks whether it was on the flamingo)
     (function () {
       var wave = document.querySelector(".face--front .wave");
       if (!wave) return;
