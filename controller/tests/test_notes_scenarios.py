@@ -7,8 +7,11 @@ words that must still fly, a sky that fills up, and one address sending note aft
 import sys
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -93,6 +96,16 @@ def test_a_word_added_in_the_studio_applies_at_once_and_removing_it_frees_it(sky
 
 
 # ---------------------------------------------------------------- floods and a full sky
+
+@pytest.mark.parametrize("word", ["a/b", "/", "بد/تر", "plain"])
+def test_any_word_the_studio_can_add_it_can_remove(sky, word):
+    app = FastAPI()
+    app.include_router(notes_mod.build_notes_router(sky, lambda: {"username": "host"}, lambda request: ip(1)))
+    c = TestClient(app)
+    assert word in c.post("/api/blocked-words", json={"word": word}).json()["words"]
+    r = c.delete("/api/blocked-words/" + quote(word, safe=""))        # (as the studio's page sends it)
+    assert r.status_code == 200 and word not in r.json()["words"]
+
 
 def test_the_sky_fills_at_seven_and_the_eighth_waits(sky):
     for i in range(NOTES_FULL):

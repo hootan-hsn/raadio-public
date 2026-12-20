@@ -330,7 +330,8 @@ class RecordingStore:
                 n += 1
             graph = ";".join(parts) + ";" + "".join(f"[v{i}]" for i in range(n)) + (
                 f"amix=inputs={n}:duration=longest:normalize=0," if n > 1 else "anull,") + (
-                "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[o]")
+                # (stereo said once more at the end: FFmpeg 6.0 can't work it out after loudnorm)
+                "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000,aformat=channel_layouts=stereo[o]")
             tmp = d / "mix.part.m4a"
             proc = await asyncio.create_subprocess_exec(
                 "nice", "-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-threads", "1",
