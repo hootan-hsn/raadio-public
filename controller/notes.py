@@ -350,7 +350,7 @@ def build_notes_router(notes: "FlamingoNotes", current_user, get_client_ip):
             bad(e)
         return {"words": notes.words()}
 
-    @r.delete("/api/blocked-words/{word}")
+    @r.delete("/api/blocked-words/{word:path}")       # (path: a word can have a slash in it)
     async def remove_word(word: str, user=Depends(current_user)):
         notes.remove_word(word)
         return {"words": notes.words()}
