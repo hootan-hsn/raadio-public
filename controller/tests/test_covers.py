@@ -1,15 +1,19 @@
 """Song covers (covers.py): from the file, else the thumbnail, else none; never in the way."""
 import asyncio
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+for k, v in (("TG_API_ID", "1"), ("TG_API_HASH", "x"), ("TG_CHANNEL_ID", "1"), ("ICECAST_SOURCE_PASSWORD", "x")):
+    os.environ.setdefault(k, v)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest                                               # noqa: E402
 
 import covers                                               # noqa: E402
+import radio_controller as rc                               # noqa: E402
 
 pytestmark = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs FFmpeg")
 
@@ -58,10 +62,6 @@ def test_only_the_last_few_are_kept():
 
 
 def test_the_cover_is_served_and_a_missing_one_is_404():
-    import os
-    for k, v in (("TG_API_ID", "1"), ("TG_API_HASH", "x"), ("TG_CHANNEL_ID", "1"), ("ICECAST_SOURCE_PASSWORD", "x")):
-        os.environ.setdefault(k, v)
-    import radio_controller as rc
     covers.COVERS.clear()
     covers.remember(5, b"\xff\xd8x")
     r = asyncio.run(rc.track_cover(5))

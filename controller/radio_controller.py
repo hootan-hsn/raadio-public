@@ -421,7 +421,8 @@ def load_track_info():
 
 def mark_stars(ids_until):
     """{id: until}: songs pinned in the channel or newly posted become stars until then (not
-    a blocked song, and not one already a star for longer). Their net and plays carry on."""
+    a blocked song, not one already a star for longer, and not one set in the studio lately:
+    rank.hand_wins). Their net and plays carry on."""
     if not ids_until:
         return 0
     now, n = time.time(), 0
@@ -429,11 +430,11 @@ def mark_stars(ids_until):
         for mid, until in ids_until.items():
             if until <= now:
                 continue
-            row = conn.execute("SELECT rank, star_until FROM track_stats WHERE telegram_msg_id = ?", (mid,)).fetchone()
+            row = conn.execute("SELECT rank, star_until, hand_at FROM track_stats WHERE telegram_msg_id = ?", (mid,)).fetchone()
             if row is None:
                 conn.execute("INSERT OR IGNORE INTO track_stats (telegram_msg_id) VALUES (?)", (mid,))
-                row = (0, None)
-            if row[0] == rank.BLOCKED or (row[0] == rank.STAR and (row[1] or 0) >= until):
+                row = (0, None, None)
+            if row[0] == rank.BLOCKED or (row[0] == rank.STAR and (row[1] or 0) >= until) or rank.hand_wins(row[2], now):
                 continue
             conn.execute("UPDATE track_stats SET rank = ?, star_until = ?, is_blacklisted = 0, tier = 1 "
                          "WHERE telegram_msg_id = ?", (rank.STAR, until, mid))
@@ -578,7 +579,7 @@ def encoder_command(mp3_url, opus_url=None, lite_url=None, mp3_lite_url=None):
         level = "aresample=48000,"
     # the peak limiter last of all, then one copy of the sound for each output
     graph = ("[0:a]" + level + station_sound() + station_finish()
-             + "alimiter=limit=0.84:attack=5:release=60:level=disabled,"
+             + LIMITER + ","
              + f"asplit={len(outputs)}" + "".join(f"[o{k}]" for k in range(len(outputs))))
     cmd += ["-filter_complex", graph]
     for k, out in enumerate(outputs):
@@ -987,7 +988,7 @@ def like_result(msg_id, who=None):
     puts it up, and enough recent likes (rank.STAR_LOVE, each fading over weeks) make the
     song a star for two weeks. Returns what it changed, for unlike (None: it didn't count)."""
     with db() as conn:
-        row = conn.execute(f"SELECT {_STATE}, love, love_at FROM track_stats WHERE telegram_msg_id = ?",
+        row = conn.execute(f"SELECT {_STATE}, love, love_at, hand_at FROM track_stats WHERE telegram_msg_id = ?",
                            (msg_id,)).fetchone()
         if not row or (who and not rank.count_vote(conn, msg_id, who, "like")):
             return None
@@ -996,7 +997,8 @@ def like_result(msg_id, who=None):
         love = love_of(row[6], row[7]) + 1
         # (a star from likes needs them from MIN_LIKERS different listeners, as moving up does:
         # one listener liking it every day doesn't make it one)
-        if love >= rank.STAR_LOVE and likers >= rank.MIN_LIKERS and st["rank"] not in (rank.STAR, rank.BLOCKED):
+        if love >= rank.STAR_LOVE and likers >= rank.MIN_LIKERS and st["rank"] not in (rank.STAR, rank.BLOCKED) \
+                and not rank.hand_wins(row[8]):
             st.update(rank=rank.STAR, star_until=time.time() + rank.STAR_DAYS * 86400, moved=st["rank"])
         _write_rank(conn, msg_id, st)
         conn.execute("UPDATE track_stats SET love = ?, love_at = ? WHERE telegram_msg_id = ?", (love, time.time(), msg_id))
@@ -1600,9 +1602,22 @@ def track_eq(path):
     return ",".join(out)
 
 
+# The peak limiter: the last thing before the encoders, and the first after a song is turned up
+# (see song_filters). Peaks above -1.5 dBFS are brought down smoothly; nothing below is touched.
+LIMITER = "alimiter=limit=0.84:attack=5:release=60:level=disabled"
+
+
 def song_filters(path, gain):
-    """The decoder's filters for a song: its loudness, then its tone (-af ... or nothing)."""
-    parts = ([f"volume={gain:.2f}dB"] if abs(gain) > 0.05 else []) + ([track_eq(path)] if track_eq(path) else [])
+    """The decoder's filters for a song: its loudness, then its tone (-af ... or nothing).
+
+    A song turned up can go past full scale, and the decoder's 16-bit output cut those peaks
+    off flat: a crackle on every drum hit of a quiet recording. The encoder's limiter came too
+    late for that, so a song that's turned up (or brightened) goes through the limiter right
+    here. latency=1: it doesn't delay the song. One turned down or left alone is untouched."""
+    eq = track_eq(path)
+    parts = ([f"volume={gain:.2f}dB"] if abs(gain) > 0.05 else []) + ([eq] if eq else [])
+    if eq or gain > 0.05:
+        parts.append(LIMITER + ":latency=1")
     return ["-af", ",".join(parts)] if parts else []
 
 
@@ -1632,7 +1647,10 @@ async def track_gain(path: str) -> float:
         proc = await asyncio.create_subprocess_exec(
             "nice", "-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-threads", "1",
             "-t", "600", "-i", path, "-vn",
-            "-filter_complex", "[0:a]aformat=channel_layouts=mono,asplit=4[a][b][c][d];[a]ebur128=framelog=quiet[o0];" + bands,
+            "-filter_complex", "[0:a]aformat=channel_layouts=stereo,asplit=2[a][m];[a]ebur128=framelog=quiet[o0];"
+            # (loudness in stereo, as the decoder sends it on (-ac 2): a mono mix-down read wide
+            # songs up to 3 dB quieter than they sound, so they came out too loud)
+            "[m]aformat=channel_layouts=mono,asplit=3[b][c][d];" + bands,
             *[x for k in range(4) for x in ("-map", f"[o{k}]", "-f", "null", "-")],
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         _out, err = await asyncio.wait_for(proc.communicate(), 90)
@@ -1715,7 +1733,10 @@ async def fetch_next(queue: TrackQueue):
         if known:
             path, got = known, os.path.getsize(known)
             break
-        path = await TG_APP.download_media(message.audio.file_id, file_name=str(DOWNLOAD_DIR) + "/")
+        # (its own name, by message: two uploads called the same, say "01.mp3", shared one path,
+        # so the second played at the first's loudness, or overwrote it while it waited in line)
+        name = os.path.basename(getattr(message.audio, "file_name", None) or "") or "song"
+        path = await TG_APP.download_media(message.audio.file_id, file_name=str(DOWNLOAD_DIR / f"{msg_id}-{name}"))
         # a download cut short plays as a song that suddenly stops: check it's all there
         got = os.path.getsize(path) if path and os.path.exists(path) else 0
         if not want or got >= want:
@@ -1774,14 +1795,23 @@ def top_up(queue: TrackQueue):
 # =====================================================================
 # PLAY LOOP
 # =====================================================================
-async def stop_decoder(dec):
+async def stop_decoder(dec, ended=False):
     """Stop an FFmpeg decoder and reap it, without ever hanging.
+
+    ended: it gave all its audio, so it's exiting by itself and gets a moment to. (Killed right
+    then, its exit code was lost or became the kill's: a song played to its end counted as
+    failed, and a show set to repeat stopped after its first time.)
 
     On Python 3.12, Process.wait() only returns once the stdout pipe has closed.
     We read the decoder at real-time speed, so asyncio has paused that pipe with
     audio still in it; after a skip or a cut-in it would never close and wait()
     hung forever, silencing the station. So: kill, read off what's left, then wait
     with a time limit."""
+    if ended and dec.returncode is None:
+        try:
+            await asyncio.wait_for(dec.wait(), 2)
+        except TimeoutError:
+            pass
     if dec.returncode is None:
         try:
             dec.kill()
@@ -1859,6 +1889,7 @@ async def play_file(bc: Broadcaster, path: str, interruptible=True, blend=False)
     current_decoder = dec
     rest = b""
     outcome = "finished"
+    ended = False                      # (the decoder gave all its audio)
     # decoded but not sent yet: with blend, the last BLEND_CUT + BLEND_FADE seconds are kept in
     # hand, so where the song ends is known before it's reached
     look = int((BLEND_CUT + BLEND_FADE) * BYTES_PER_SEC) // FRAME * FRAME if blend else 0
@@ -1907,6 +1938,7 @@ async def play_file(bc: Broadcaster, path: str, interruptible=True, blend=False)
                 outcome = "failed"
                 break
             if not data:
+                ended = True
                 # the end: blend (a long enough song, played on its own to here), else send the rest
                 if blend and decoded >= BLEND_MIN * BYTES_PER_SEC and len(buf) >= look:
                     keep = len(buf) - look
@@ -1928,7 +1960,7 @@ async def play_file(bc: Broadcaster, path: str, interruptible=True, blend=False)
                 del buf[:CHUNK]
                 await bc.write(mixed_in(out))
     finally:
-        await stop_decoder(dec)
+        await stop_decoder(dec, ended)
         current_decoder = None
         skip_requested = False
 
