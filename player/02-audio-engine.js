@@ -172,7 +172,7 @@
     var takenAt = 0;
     function taken() {
       takenAt = Date.now();
-      if (!IOS || !interrupted || !asked || takenAt - interrupted > 1000) return;
+      if (!QUIET_IDLE || !interrupted || !asked || takenAt - interrupted > 1000) return;
       asked = false;
       emit("state", "paused");
     }
