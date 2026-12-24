@@ -12,6 +12,7 @@
     var gen = 0, held = null, holdTimer = null, fadeTimer = null;
     var lastTime = 0, lastAdvance = 0, lastBufEnd = 0, lastGrow = 0;
     var interrupted = 0, intTimer = 0;     // when the phone paused us (see the "pause" listener)
+    var asked = false;                     // ...or the listener did (the lock screen, a headset): only they start it again
     var probing = 0, lastTryAt = 0, tryAway = false;   // (see probe; tryAway: the last start was made in the background)
     var bufDelay = 7; // seconds buffered ahead (Icecast's burst, see streamInfo); set from the stream on each connect (resetWatch)
     // The moment being heard, on this device's clock, driven by the audio element's own
@@ -70,9 +71,11 @@
       });
       el.preload = "none";
       el.setAttribute("playsinline", "");
-      el.addEventListener("ended", function () { if (el === cur && wanted && el.src !== keep.src) curDown("ended"); });
+      // (not while paused by the phone or a headset: a paused stream's connection is let go by
+      // the server after a while, and reconnecting then started the music again by itself)
+      el.addEventListener("ended", function () { if (el === cur && wanted && !interrupted && el.src !== keep.src) curDown("ended"); });
       el.addEventListener("error", function () {
-        if (el === cur && wanted && el.getAttribute("src") && el.src !== keep.src) curDown("error");
+        if (el === cur && wanted && !interrupted && el.getAttribute("src") && el.src !== keep.src) curDown("error");
       });
       // ran out of audio (slow network, dropped connection): say so at once, so the tuning
       // sound covers the gap instead of silence
@@ -105,6 +108,9 @@
       });
       el.addEventListener("play", function () {
         if (el !== cur || !interrupted || probing) return;
+        // They pressed pause themselves: it stays paused. (Unlocked, an iPhone puts a player back
+        // to what it was doing when it was locked: a pause made on the lock screen was undone)
+        if (asked) { try { el.pause(); } catch (e) { /* ignore */ } return; }
         var away = Date.now() - interrupted;
         interrupted = 0; clearTimeout(intTimer);
         // handed back quickly: carry on; after a longer pause, jump back to what's on air now
@@ -113,8 +119,9 @@
     });
 
     var ANDROID_PHONE = /Android/.test(navigator.userAgent);
-    function interrupt() {
+    function interrupt(byListener) {
       interrupted = Date.now();
+      asked = !!byListener;
       // (a switch of quality under way is let go: its new stream went on by itself, kept asking
       // the phone for the sound back during a call, and left the radio off after it)
       endFade();
@@ -129,10 +136,45 @@
       // A call in the first seconds of a stream started in the background: Android hadn't come
       // to know it yet, and doesn't give it the sound back. So it's tried again now and then, at
       // a whisper, for as long as a call may ring or be short (see probe)
-      if (ANDROID_PHONE && document.hidden && tryAway && Date.now() - lastTryAt < 5000) {
+      if (!byListener && ANDROID_PHONE && document.hidden && tryAway && Date.now() - lastTryAt < 5000) {
         probesTo = interrupted + 300000;
         clearTimeout(probeT); probeT = setTimeout(probe, 5000);
       }
+    }
+    // Safari's own pause, not the listener's: another tab (a video, a voice message on a web
+    // page) starts its sound, and Safari asks the radio to pause through the lock-screen
+    // "pause" (see setupMediaSession). That used to count as pressing stop, so the radio
+    // stayed off for good once the other sound was done, not even the tuning sound. In the
+    // background it's an interruption like a call: paused, still on, and back the moment you
+    // return to Raadio or press play on the lock screen. (A try under way is let go: its
+    // sound would fight the other tab's; returning starts a fresh one.)
+    // byListener: it can only have been them (see setupMediaSession). Then it's a pause like any
+    // music player's: it stays paused, also on coming back to the page (unlocking a phone often
+    // opens it, and the music used to start by itself), until they press play.
+    function hold(byListener) {
+      if (!wanted) return false;
+      if (Date.now() - takenAt < 500) byListener = false;              // (it was another tab: see taken)
+      if (interrupted) { if (byListener) asked = true; return true; }   // (the phone already paused it: stays held)
+      if (connecting || !audible(cur)) { gen++; connecting = false; clearHold(); release(nxt); stopKeep(); }
+      // (the other stream of a switch first: with two playing, Chrome on Android forgets the one
+      // that pauses. The other let go after it, none was left: the lock-screen player closed
+      // 2.5 s later, and Play on it or on a headset did nothing)
+      endFade();
+      if (weak.drop) weak.drop();
+      try { if (!cur.paused) cur.pause(); } catch (e) { /* ignore */ }
+      interrupt(byListener);
+      return true;
+    }
+    // On an iPhone that "pause" comes for a press on the lock screen and for another tab's sound
+    // alike, with nothing in it to tell them apart. But what takes the sound also interrupts the
+    // page's Web Audio, which a press never does (Safari says so ~0.1 s after the pause; iOS
+    // 27). Then it wasn't the listener: the radio is back when they return to it.
+    var takenAt = 0;
+    function taken() {
+      takenAt = Date.now();
+      if (!IOS || !interrupted || !asked || takenAt - interrupted > 1000) return;
+      asked = false;
+      emit("state", "paused");
     }
     // Back on screen after the phone took the sound (Android). An incoming call lights the
     // screen up and shows the page for a moment while it's still ringing, and any sound tried
@@ -148,7 +190,7 @@
     }
     function probe() {
       clearTimeout(probeT); probeT = 0;
-      if (probing || !wanted || !interrupted || !cur.paused) return;
+      if (probing || !wanted || !interrupted || asked || !cur.paused) return;
       var el = cur, vol = el.volume, mine = interrupted;
       probing = 1;
       try { el.volume = WHISPER; } catch (e) { /* ignore */ }
@@ -156,7 +198,7 @@
         if (!probing) return;
         probing = 0;
         try { el.volume = vol; } catch (e) { /* ignore */ }
-        if (el !== cur || !wanted || interrupted !== mine) return;
+        if (el !== cur || !wanted || interrupted !== mine || asked) return;
         if (!el.paused) { interrupted = 0; clearTimeout(intTimer); connect("resume"); }
         else if (Date.now() < probesTo) probeT = setTimeout(probe, 5000);
       };
@@ -170,6 +212,46 @@
     keep.preload = "auto";
     keep.src = silentWav();
 
+    // Stopped, the radio stays in the notification bar (and on the lock screen), paused, with
+    // its play button, as a music app does. Android's Chrome shows that notification only
+    // while the page has a player loaded, and a stop unloads the streams (live radio isn't
+    // held paused: it would go on downloading), so the notification went, and with nothing
+    // playing Android soon closed the page in the background. So a stop leaves this one
+    // loaded and paused in their place: 20 s of the same inaudible sound (a player under 5 s
+    // doesn't get a notification), played for a moment so it counts, then paused. Play, from
+    // the notification or the page, tunes in again as usual; it's put away once live.
+    var park = new Audio(), parkSrc = "", parking = 0;
+    park.preload = "auto";
+    // Not only Android's Chrome: an iPhone, a Mac or a PC with nothing loaded has no Raadio
+    // left to send a headset's or a keyboard's play to either. And Firefox (Firefox Focus on
+    // Android) hands the buttons only to a player it has heard: it takes the near-silence of
+    // ±1 step for silence. So pause on Bluetooth earbuds worked, and play then did nothing.
+    // The parked sound is a 60 Hz hum some 70 dB down (and only for the moment it plays):
+    // nothing anyone hears, but sound to Firefox.
+    function parkOn() {
+      if (!("mediaSession" in navigator)) return;
+      try {
+        if (!parkSrc) parkSrc = silentWav(20, true);
+        if (park.src !== parkSrc) park.src = parkSrc;
+        park.currentTime = 0;
+        offStage(park, false);
+        var mine = ++parking;
+        var hold = function () {
+          if (mine !== parking || wanted) return;
+          try { park.pause(); navigator.mediaSession.playbackState = "paused"; } catch (e) { /* ignore */ }
+        };
+        var p = park.play();
+        if (p && p.then) p.then(function () { setTimeout(hold, 500); }, function () { /* not allowed: as before */ });
+        else setTimeout(hold, 500);
+      } catch (e) { /* ignore */ }
+    }
+    function unpark() {
+      parking++;
+      if (!park.getAttribute("src")) return;
+      try { park.pause(); park.removeAttribute("src"); park.load(); } catch (e) { /* ignore */ }
+      offStage(park, true);
+    }
+
     var starving = false;
     var stallAt = 0;
     function starve(on) {
@@ -179,11 +261,15 @@
       else if (stallAt) { if (!(cur._sought && performance.now() - cur._sought < 1500)) weak.stalled(Date.now() - stallAt); stallAt = 0; }
       emit(on ? "stall" : "flow");
     }
-    function emit(evt, data) { (handlers[evt] || []).forEach(function (fn) { try { fn(data); } catch (e) { console.error(e); } }); }
+    function emit(evt, data) {
+      if (evt === "state" && data === "live") unpark();
+      (handlers[evt] || []).forEach(function (fn) { try { fn(data); } catch (e) { console.error(e); } });
+    }
     function on(evt, fn) { (handlers[evt] = handlers[evt] || []).push(fn); }
 
-    function silentWav() {
-      var rate = 8000, n = rate;   // 1 s, 16-bit mono
+    // faint: a 60 Hz hum ~70 dB down instead (see parkOn), still far below hearing
+    function silentWav(secs, faint) {
+      var rate = 8000, n = rate * (secs || 1);   // (1 s unless asked), 16-bit mono
       var buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
       function w(o, s) { for (var i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); }
       w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt ");
@@ -191,7 +277,7 @@
       v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
       w(36, "data"); v.setUint32(40, n * 2, true);
       // ±1 LSB (about -90 dB): inaudible, but not digital silence, so the page still counts as playing
-      for (var i = 0; i < n; i++) v.setInt16(44 + i * 2, (i & 1) ? 1 : -1, true);
+      for (var i = 0; i < n; i++) v.setInt16(44 + i * 2, faint ? Math.round(10 * Math.sin(2 * Math.PI * 60 * i / rate)) : (i & 1) ? 1 : -1, true);
       return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
     }
 
@@ -833,12 +919,18 @@
       bufDelay = burstSeconds();         // a new connection starts with Icecast's burst
     }
 
-    function connect(reason) {
+    // (byTap: Play pressed (the page, a headset, the lock screen): the stream is set playing
+    // within the press, as a start is. A phone lets a page start sound only from a press, and a
+    // try begun a moment later, after it, could be refused: the headphones' play did nothing)
+    function connect(reason, byTap) {
+      // paused by the listener: nothing but their own press starts it again (not the line
+      // coming back, nor a try that was still waiting its turn)
+      if (interrupted && asked && !byTap) return;
       // paused by the phone: it waits for the phone to give the sound back, or for the listener
       // to come back or press play ("resume"). The line returning during a call (mobile data
       // often stops for one) started a try that the call refused, and Android then never gave
       // the sound back; and while another app played, the radio would have started over it.
-      if (interrupted && reason !== "resume") return;
+      if (interrupted && !byTap && reason !== "resume" && reason !== "background") return;
       lastTryAt = Date.now(); tryAway = document.hidden;
       if (weak.op) { clearInterval(weak.jt); weak.jt = 0; if (weak.op !== cur) release(weak.op); weak.op = null; }
       interrupted = 0; clearTimeout(intTimer);
@@ -847,8 +939,10 @@
       clearHold();
       if (!audible(cur)) { startKeep(); emit("state", "connecting"); }
       emit("connecting", reason);
-      // After our own skip the old source needs a moment to drop off the mount
-      setTimeout(function () { attempt(my, reason, 0); }, reason === "skip" ? 350 : 0);
+      // After our own skip the old source needs a moment to drop off the mount. A start is
+      // tried at once: it comes from a tap, and the stream is set playing within it (attempt).
+      if (reason === "start" || byTap) attempt(my, reason, 0, byTap);
+      else setTimeout(function () { attempt(my, reason, 0); }, reason === "skip" ? 350 : 0);
     }
 
     // Head start: when a finger (or mouse button) goes down on Play, start downloading the
@@ -872,8 +966,9 @@
       }, 4000);
     }
 
-    function attempt(my, reason, n) {
+    function attempt(my, reason, n, byTap) {
       if (my !== gen || !wanted) return;
+      lastTryAt = Date.now();
       var el = nxt;
       if (el === cur) return;
       var warmed = warmEl === el && n === 0 && Date.now() - warmAt < 4000 && !!el.getAttribute("src");
@@ -953,8 +1048,18 @@
       el.addEventListener("canplay", ok);
       el.addEventListener("error", bad);
       if (!warmed && !el._feed) el.load();
-      else if (el.error) bad();
-      else if (el.readyState >= 3) ok();             // already had enough while the finger was down
+      else if (el.error) { bad(); return; }
+      // Started by a tap on Play: the stream is set playing now, unheard, while the tap still
+      // counts (after load(), which would call it off). A phone lets a page start sound only
+      // from a tap, and by the time the stream could play (canplay) the listener may have put
+      // the app away: its play() was refused there, and only the tuning sound went on.
+      // Already playing, it's just turned up when it's ready (promote).
+      if ((reason === "start" || byTap) && el.paused) {
+        quietStart(el);
+        var early = el.play();
+        if (early && early.catch) early.catch(function () { /* promote plays it again */ });
+      }
+      if ((warmed || el._feed) && el.readyState >= 3) ok();   // already had enough while the finger was down
     }
 
     function ready(my, el, reason) {
@@ -987,6 +1092,13 @@
     // and still counts as playing, so a skip works the same with the screen on or off.
     // Browsers that won't change an element's volume (iPhone) mute it instead.
     var WHISPER = 0.003, ducked = false;
+    // A stream that's starting out unheard (crossfading in, or being lined up beside the one
+    // playing) is set to a whisper, never 0 or muted: Chrome on Android pauses a silent stream
+    // in the background. Browsers that won't change an element's volume (iPhone) mute it:
+    // Safari keeps a muted stream going.
+    function quietStart(el) {
+      if (canFade) { el.muted = false; el.volume = WHISPER; } else el.muted = true;
+    }
     function skipDuck(on, ms) {
       ducked = !!on;
       if (!cur.getAttribute("src")) return;
@@ -1044,7 +1156,7 @@
       cur = el; nxt = old;
       clearInterval(volTimer); volTimer = 0;
       el.muted = ducked && !canFade;
-      el.volume = ducked ? (canFade ? WHISPER : 1) : fade ? 0 : (soft && canFade ? 0.15 : 1);   // (mid-skip: stays down)
+      el.volume = ducked ? (canFade ? WHISPER : 1) : fade ? WHISPER : (soft && canFade ? 0.15 : 1);   // (mid-skip: stays down; fading in: from a whisper, see quietStart)
       // (Opus in Safari starts where its burst does, ~4 s behind everyone: see stepIn)
       var aimed = SAFARI && !GECKO && !el._feed && el._g0 != null && !!srv.sync && srv.clock != null && !onClock(el) && syncTarget() - el._g0 > 0.3;
       if (aimed) el._stepping = true;
@@ -1056,14 +1168,14 @@
         if (settled || my !== gen) return;
         settled = true;
         cur = old; nxt = el; release(el);
-        stop(); emit("blocked");
+        if (!bgRetry()) { stop(); emit("blocked"); }
       }, 6000);
       Promise.resolve(p).then(function () {
         if (settled || my !== gen) return;
         settled = true; clearTimeout(guard);
         connecting = false;
         if (weak.low && !everPlayed) weak.downAt = Date.now();     // (started low: steady time counts from here)
-        playedHere = true; everPlayed = true;
+        playedHere = true; everPlayed = true; bgTries = 0;
         if (useOpus && !opusWorked) { opusWorked = true; emit("codec", "opus"); }
         if (el._feed) mseWorked = true;
         if (lite()) liteWorked = true;
@@ -1077,9 +1189,23 @@
         if (settled || my !== gen) return;
         settled = true; clearTimeout(guard);
         cur = old; nxt = el; release(el);
-        if (err && err.name === "NotAllowedError") { stop(); emit("blocked"); }
+        if (err && err.name === "NotAllowedError") { if (!bgRetry()) { stop(); emit("blocked"); } }
         else { connecting = false; connect("error"); }
       });
+    }
+
+    // The phone locked while the stream was still starting (the tuning sound on): Android may
+    // refuse to start a new sound in the background. That used to stop the player ("Tap play
+    // to resume") with the screen off. Now it keeps the page playing (keep), tries again every
+    // few seconds, and starts at once when the screen comes back on (see visibilitychange).
+    var bgTries = 0;
+    function bgRetry() {
+      if (!wanted || !document.hidden || bgTries >= 40) return false;
+      bgTries++;
+      connecting = false;
+      startKeep();
+      setTimeout(function () { if (wanted && !connecting && !audible(cur)) connect("background"); }, 3000);
+      return true;
     }
 
     // ms: how long (a skip's new song: CROSSFADE_MS; HQ <-> Saver: longer, see retune). Eased
@@ -1092,7 +1218,7 @@
       fadeTimer = setInterval(function () {
         var k = clamp((performance.now() - start) / D, 0, 1);
         k = k * k * (3 - 2 * k);
-        to.volume = k;
+        to.volume = Math.max(k, WHISPER);         // (never 0: see quietStart)
         from.volume = 1 - k;
         if (k >= 1) fadeEnd();
       }, 30);
@@ -1111,7 +1237,30 @@
     // download finishes (networkState goes IDLE) while 1-3 s of audio is still buffered,
     // which is enough time to open the next connection before anything goes quiet.
     // (Chrome only updates the buffered range in ~2 s steps, so it can't be used for this.)
+    // The stream on air paused, and nobody paused it (no phone interruption, no stop): the
+    // browser did, as Chrome on Android does to a quiet stream in the background. Nothing else
+    // notices that (it isn't a stall: the time just doesn't move), so the page stayed silent
+    // until it was opened. Start it again after 1.5 s; if that doesn't work, reconnect.
+    var pausedSince = 0, unpauseTried = false;
+    function strayPause(now) {
+      if (!wanted || connecting || held || interrupted || !cur.paused || cur.ended || !cur.getAttribute("src") || cur.src === keep.src) {
+        pausedSince = 0; unpauseTried = false;
+        return false;
+      }
+      if (!pausedSince) pausedSince = now;
+      else if (!unpauseTried && now - pausedSince > 1500) {
+        unpauseTried = true;
+        emit("unpaused", "stream paused by the browser");
+        var p = cur.play();
+        if (p && p.catch) p.catch(function () { if (wanted && !connecting && cur.paused) { pausedSince = 0; unpauseTried = false; connect("paused"); } });
+      } else if (unpauseTried && now - pausedSince > 4000) {
+        pausedSince = 0; unpauseTried = false;
+        connect("paused");
+      }
+      return true;
+    }
     setInterval(function () {
+      if (strayPause(Date.now())) return;
       if (!wanted || connecting || held || !cur.getAttribute("src") || cur.paused) return;
       var now = Date.now();
       var t = cur.currentTime;
@@ -1269,7 +1418,7 @@
       if (op === cur) { connect("quality"); return; }
       setRate(cur, 1);
       release(op);
-      op.preload = "auto"; op.muted = true; op.volume = 1;
+      op.preload = "auto"; quietStart(op);
       openStream(op, streamUrl());
       var my = gen, t0 = Date.now(), ok = 0;
       weak.op = op;
@@ -1289,7 +1438,7 @@
         var old = cur;
         cur = op; nxt = old;
         var fade = canFade && audible(old);
-        if (fade) op.volume = 0;
+        if (canFade) op.volume = fade ? WHISPER : 1;   // (lined up at a whisper, see quietStart)
         op.muted = old.muted;
         if (fade) crossfade(old, op, QUALITY_FADE_MS); else release(old);
         var l = lag(op);
@@ -1395,9 +1544,13 @@
     }
 
     function play() {
-      probing = 0; clearTimeout(probeT); probeT = 0;
-      if (wanted) {                    // interrupted by the phone: back on air
-        if (interrupted && !connecting) connect("resume");
+      asked = false; probing = 0; clearTimeout(probeT); probeT = 0;
+      if (wanted) {
+        // interrupted by the phone: back on air. And on, but nothing coming out (a try that
+        // hung while the phone had the sound): Play on the lock screen used to do nothing
+        // then; it starts again (unless a try has only just begun)
+        if (interrupted) connect("resume", true);
+        else if (!audible(cur) && !(connecting && Date.now() - lastTryAt < 8000)) revive("play pressed with nothing playing", true);
         return;
       }
       wanted = true;
@@ -1412,19 +1565,20 @@
     function heldPlayer() { return ANDROID_PHONE && cur.paused && !cur.error && cur.readyState >= 2 && !!cur.getAttribute("src") && cur.src !== keep.src; }
     function back() {
       if (!interrupted) return;
-      if (heldPlayer()) { probesTo = Date.now() + 600000; probe(); } else play();
+      if (heldPlayer() && !asked) { probesTo = Date.now() + 600000; probe(); } else play();
     }
 
     function stop() {
       wanted = false;
       probing = 0; clearTimeout(probeT); probeT = 0;
-      interrupted = 0; clearTimeout(intTimer);
+      interrupted = 0; asked = false; clearTimeout(intTimer);
       gen++;
       clearInterval(volTimer); volTimer = 0;
       starving = false;
       connecting = false;
       clearHold();
       if (fadeTimer) { clearInterval(fadeTimer); fadeTimer = null; fadeEnd = null; }
+      parkOn();                        // (before the streams go: the notification stays, paused)
       release(cur); release(nxt);
       stopKeep();
       emit("state", "idle");
@@ -1437,13 +1591,34 @@
       if (connecting && stuckTry) { kicked = true; stuckTry(); kicked = false; }
       else if (cur._feed && cur._feed.resuming && audible(cur)) cur._feed.now();
     }
+    // On, nothing coming out, and nothing trying: start over from nothing (the tuning sound
+    // comes back with it). Whatever was waiting is dropped (connect moves gen on).
+    function revive(why, byTap) {
+      connecting = false; stuckTry = null; clearHold();
+      emit("unpaused", why);
+      connect("resume", byTap);
+    }
+    // The safety net: the player is on (not paused by the phone, not offline), there's no
+    // sound, and no try has started for 45 s. A healthy start or retry never goes that long
+    // between tries (each gives up within 30 s, the next follows within 4 s), so it's stuck:
+    // a try that hung while the phone had the sound, say. It used to stay silent, not even
+    // the tuning sound, until Play was pressed twice.
+    setInterval(function () {
+      if (!wanted || interrupted || held || !navigator.onLine || audible(cur)) return;
+      if (Date.now() - lastTryAt > 45000) revive("nothing playing and nothing trying");
+    }, 2000);
     document.addEventListener("visibilitychange", function () {
       // (a skip carries on in the background: nothing in it is muted, see skipDuck)
       if (document.hidden && wanted) {
         try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
       }
+      if (document.visibilityState === "visible") bgTries = 0;
+      if (wanted && interrupted && asked) return;      // (they paused it: it waits for them)
       if (document.visibilityState === "visible" && wanted && interrupted && heldPlayer()) probeSoon();
       else if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
+      // still "connecting", but no try is listening any more (one waited on a phone that had
+      // the sound, and gave up while the page was asleep): start over, rather than sit silent
+      else if (document.visibilityState === "visible" && wanted && connecting && !stuckTry && !audible(cur) && Date.now() - lastTryAt > 12000) revive("back on screen with nothing playing");
       else if (document.visibilityState === "visible" && wanted) unstick();
     });
     window.addEventListener("online", function () {
@@ -1459,6 +1634,8 @@
       play: play,
       stop: stop,
       back: back,
+      hold: hold,
+      taken: taken,
       toggle: function () { if (wanted && !interrupted) stop(); else play(); },
       warm: warm,
       skip: function () { if (wanted && !CONFIG.CONTINUOUS_STREAM) connect("skip"); },
@@ -1479,6 +1656,8 @@
       moved: function () { if (connecting && stuckTry) { kicked = true; stuckTry(true); kicked = false; } },
       isPaused: function () { return !!interrupted || !audible(cur); },
       isHeld: function () { return !!interrupted; },
+      // paused by the phone, not by the listener: it comes back by itself
+      isWaiting: function () { return !!interrupted && !asked; },
       opus: function () { return useOpus; },
       // Seconds between a moment being due on the server and this listener hearing it:
       // this browser's buffer (smoothed, see the watchdog) less the stream's edge

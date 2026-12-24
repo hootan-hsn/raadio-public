@@ -40,7 +40,7 @@
     });
     ui.playBtn.setAttribute("aria-label", playing ? "Stop" : "Play");
     if ("mediaSession" in navigator) {
-      var wait = next === "paused" && KEEP_AWAKE;
+      var wait = next === "paused" && KEEP_AWAKE && engine.isWaiting();
       clearTimeout(awakeTimer);
       if (wait) awakeTimer = setTimeout(function () { if (state === "paused") try { navigator.mediaSession.playbackState = "paused"; } catch (e) { /* ignore */ } }, 1800000);
       try { navigator.mediaSession.playbackState = playing || wait ? "playing" : "paused"; } catch (e) { /* ignore */ }
@@ -54,7 +54,7 @@
     else if (s === "connecting") setStatus("Tuning in…");
     else if (s === "offline") setStatus("Offline — music resumes when you reconnect");
     else if (s === "idle") setStatus("Ready to play");
-    else if (s === "paused") setStatus("Paused by your phone — back when you return");
+    else if (s === "paused") setStatus(engine.isWaiting() ? "Paused by your phone — back when you return" : "Paused — press play to carry on");
   });
   // (fed in: the connection broke but the music plays on from the buffer while it reconnects)
   engine.on("resuming", function (d) {

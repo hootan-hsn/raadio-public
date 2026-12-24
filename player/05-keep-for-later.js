@@ -7,7 +7,8 @@
      crossfade, once the connection returns. */
   var keeper = (function () {
     var DB = "raadio-keep", STORE = "pieces", KEEP_S = 3 * 3600, PIECE_S = 60;
-    var db = null, on = false, ctl = null, retry = 0, piece = null, heads = null, ogg = true;
+    var QUIET_MS = 15000;              // nothing arriving for this long: the connection is dead
+    var db = null, on = false, ctl = null, retry = 0, piece = null, heads = null, ogg = true, small = false;
     var tape = null, tapeOn = false, tapeAt = 0, deadSince = 0, ate = false, holdT = 0;
     var badge = document.createElement("span");
     badge.className = "rec-badge"; badge.hidden = true; badge.setAttribute("aria-hidden", "true");
@@ -68,7 +69,7 @@
       if (!piece) piece = { at: Date.now() / 1000, chunks: [], secs: 0, g0: null, bytes: 0 };
       if (!ogg) {
         piece.chunks.push(bytes); piece.bytes += bytes.length;
-        piece.secs = piece.bytes / (engine.quality() === "saver" ? 8000 : 16000);
+        piece.secs = piece.bytes / (small ? 8000 : 20000);   // (MP3 at 64k or 160k: HQ_MP3_BITRATE, MP3_LITE_BITRATE)
       } else {
         var b = new Uint8Array(spill.length + bytes.length);
         b.set(spill); b.set(bytes, spill.length);
@@ -97,17 +98,24 @@
     }
     function connect() {
       if (!on) return;
-      var opus = engine.opus(), small = engine.quality() === "saver";
+      var opus = engine.opus();
+      small = engine.quality() === "saver";
       ogg = opus; heads = []; spill = new Uint8Array(0); piece = null;
       var url = hosts.current() + (opus ? (small ? CONFIG.STREAM_OPUS_LITE : CONFIG.STREAM_OPUS) : (small ? CONFIG.STREAM_MP3_LITE : CONFIG.STREAM_MP3)) + "?keep=1&t=" + Date.now();
-      ctl = "AbortController" in window ? new AbortController() : null;
-      fetch(url, { cache: "no-store", signal: ctl ? ctl.signal : undefined }).then(function (r) {
+      var my = ctl = "AbortController" in window ? new AbortController() : null, quiet = 0;
+      // (a connection that died with the line, the phone changing networks say, never errors by
+      // itself: it said "Saving" and saved nothing more. Let go, and a new one below: its burst,
+      // ~28 s of Opus, covers the wait)
+      function alive() { clearTimeout(quiet); quiet = setTimeout(function () { if (my) my.abort(); }, QUIET_MS); }
+      alive();
+      fetch(url, { cache: "no-store", signal: my ? my.signal : undefined }).then(function (r) {
         if (!r.ok || !r.body) throw new Error("HTTP " + r.status);
         var rd = r.body.getReader();
         return (function read() {
-          return rd.read().then(function (x) { if (x.done || !on) return; take(x.value); return read(); });
+          return rd.read().then(function (x) { if (x.done || !on) return; alive(); take(x.value); return read(); });
         })();
       }).catch(function () { /* the connection dropped: try again below */ }).then(function () {
+        clearTimeout(quiet);
         if (piece) { var p = piece; piece = null; save(p); }
         if (on) retry = setTimeout(connect, 5000);
       });

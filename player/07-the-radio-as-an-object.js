@@ -202,6 +202,7 @@
      far as needed; then it takes the next more compact step (fit-1 .. 4, styles: "The radio
      never scrolls") until it fits; then the page is locked so it can't be dragged up and down.
      Rechecked when the screen size changes. */
+  var refit = function () {};            // measure again soon (back from the studio: see flip)
   (function fitRadio() {
     var de = document.documentElement, front = document.querySelector(".face--front"), stage = document.querySelector(".stage");
     if (!front || !stage) return;
@@ -266,7 +267,18 @@
     }
     var gIcon = $("guide-icon");
     if (gIcon && "MutationObserver" in window) new MutationObserver(function () { soon(); }).observe(gIcon, { attributes: true, attributeFilter: ["hidden"] });
-    function soon() { clearTimeout(timer); timer = setTimeout(function () { fit(); align(); }, 120); }
+    // (Not while the radio turns to the studio or back, nor from its back: places read off the card
+    // half-way round left the logo wider and the studio icon past the window's edge after a visit.
+    // Measured once it has landed)
+    function soon() {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        if (turning) { soon(); return; }
+        fit();
+        if (!flipped) align();
+      }, 120);
+    }
+    refit = soon;
     window.addEventListener("resize", soon);
     window.addEventListener("orientationchange", soon);
     if (window.visualViewport) window.visualViewport.addEventListener("resize", soon);
@@ -369,8 +381,27 @@
      radio turning over to the studio whooshes past edge-on and lands with a soft knock. */
   var sfx = (function () {
     var ctx = null, out = null, noise = null;
+    // Put to sleep once its sounds have finished, on WebKit (Safari, every browser on an iPhone)
+    // and Android. Safari counts a page's running sound as something playing, like the radio, and
+    // sends a headset's play/pause to whichever played last; and many Bluetooth headphones choose
+    // between "play" and "pause" by whether sound is still streaming to them, which a silent
+    // output is for ~30 s in Chrome. Either way the first press after a pause was lost, and
+    // resuming took two. Asleep, nothing streams; the next sound wakes it.
+    var SLEEPS = (function () { try { var u = navigator.userAgent; return /Android/.test(u) || (/AppleWebKit\//.test(u) && !/Chrome\/|Chromium|Edg\/|OPR\//.test(u)); } catch (e) { return false; } })();
+    var restT = 0, restAt = 0;
+    function rest(ms) {
+      if (!SLEEPS || !ctx) return;
+      var at = Date.now() + ms;
+      if (restT && at <= restAt) return;
+      clearTimeout(restT); restAt = at;
+      restT = setTimeout(function () {
+        restT = 0;
+        if (ctx.state !== "running") return;
+        try { var p = ctx.suspend(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
+      }, ms);
+    }
     function setup() {
-      if (ctx) { if (ctx.state === "suspended") { try { ctx.resume(); } catch (e) { /* ignore */ } } return ctx; }
+      if (ctx) { if (ctx.state !== "running") { try { var r = ctx.resume(); if (r && r.catch) r.catch(function () {}); } catch (e) { /* ignore */ } } rest(700); return ctx; }
       var AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
       try { ctx = new AC(); } catch (e) { return null; }
@@ -381,6 +412,7 @@
       noise = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
       var d = noise.getChannelData(0);
       for (var i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+      rest(700);
       return ctx;
     }
     function ok() { return !perf.reducedMotion && setup(); }
@@ -410,6 +442,7 @@
       paper: function (ms, folding) {
         if (!ok()) return;
         var t = ctx.currentTime + 0.01, D = ms / 1000;
+        rest(ms + 500);
         hiss(t, D * 0.95, "lowpass", 700, 3200, 0.7, 0.07, D * 0.55);          // the sheet moving through air
         var n = Math.round(D * 26);
         for (var i = 0; i < n; i++) {                                         // crinkles, thicker toward the end
@@ -427,12 +460,14 @@
       whisk: function (ms) {
         if (!ok()) return;
         var t = ctx.currentTime + 0.01, D = (ms || 500) / 1000;
+        rest(D * 1000 + 500);
         hiss(t, D, "bandpass", 1600, 500, 1.1, 0.08, D * 0.35);
       },
       // the radio card turning over: a whoosh past edge-on, then it lands
       flip: function (ms) {
         if (!ok()) return;
         var t = ctx.currentTime + 0.01, D = (ms || 700) / 1000, mid = D * 0.43;
+        rest(D * 1000 + 600);
         hiss(t, mid, "bandpass", 300, 1700, 0.9, 0.16, mid * 0.9);
         hiss(t + mid, D - mid, "bandpass", 1700, 420, 0.9, 0.12, 0.02);
         tone(t + D, 0.09, 210, 140, 0.16);                                     // the soft knock as it settles

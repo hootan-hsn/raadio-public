@@ -545,7 +545,7 @@
       document.body.classList.remove("is-turning");
       turning = false;
       curator.settled();
-      if (toBack) studio.opened();
+      if (toBack) studio.opened(); else refit();      // (the screen may have changed size meanwhile)
       releaseFloat();
     }
     if (!animated) { middle(); finish(); return; }
@@ -617,6 +617,8 @@
   });
   $("login-dialog").addEventListener("close", function () { showPassword(false); });
 
+  // (the note that any name and password work: only true with the demo login)
+  document.querySelector("#login-form .demo-note").hidden = !CONFIG.DEMO_LOGIN;
   $("login-form").addEventListener("submit", function (e) {
     e.preventDefault();
     var btn = $("login-submit"), err = $("login-error");

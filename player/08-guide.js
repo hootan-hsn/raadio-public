@@ -569,6 +569,7 @@
     }
     page.addEventListener("scroll", follow, { passive: true });
     window.addEventListener("resize", follow);
+    root.addEventListener("folding", function () { close(false); });           // (Back, with a card open)
     new MutationObserver(function () { if (root.hidden) close(false); }).observe(root, { attributes: true, attributeFilter: ["hidden"] });
   })();
 
@@ -822,10 +823,50 @@
     // the paper over the radio (from the moment it opens until it's folded away)
     new MutationObserver(function () { guideUp = !root.hidden; }).observe(root, { attributes: true, attributeFilter: ["hidden"] });
     guideUp = !root.hidden;
-    function close(e) {
+    // The open paper is a step in the browser's history, so Back (Android's button, the swipe
+    // from the edge) folds it away instead of leaving the radio. Closed by its own button, the
+    // step is taken out again.
+    // Chrome passes over such a step until something on the page has been tapped, so on a first
+    // visit, with the paper up by itself, Back left the radio. On Android it has a signal of its
+    // own for Back (CloseWatcher), which works from the start: there that takes the step's place.
+    var step = false, backed = false, watcher = null;
+    var WATCH = /Android/i.test(navigator.userAgent) && "CloseWatcher" in window;
+    function stepped() { try { return !!(history.state && history.state.guide); } catch (e) { return false; } }
+    function stepOn() {
+      if (step || watcher) return;
+      if (WATCH) {
+        try {
+          watcher = new CloseWatcher();
+          watcher.onclose = function () {
+            watcher = null;
+            if (busy) backed = true; else close({});
+          };
+          return;
+        } catch (e) { watcher = null; }
+      }
+      try { if (!stepped()) history.pushState({ guide: 1 }, ""); step = true; } catch (e) { /* ignore */ }
+    }
+    function stepOff() {
+      if (watcher) { var w = watcher; watcher = null; w.onclose = null; w.destroy(); return; }
+      if (!step) return;
+      step = false;
+      if (stepped()) { try { history.back(); } catch (e) { /* ignore */ } }
+    }
+    window.addEventListener("popstate", function (e) {
+      if (stepped()) { if (root.hidden && !busy) open(false); return; }      // (Forward)
+      if (!step) return;
+      step = false;
+      if (busy) backed = true;                       // (still unfolding: closed once it's open)
+      else close({}, e.hasUAVisualTransition);
+    });
+
+    // swiped: the browser has already slid the paper away, so it's simply gone
+    function close(e, swiped) {
       if (busy || root.hidden) return;
       busy = true;
       remember();
+      stepOff();
+      root.dispatchEvent(new Event("folding"));
       var byKeys = !e || e.type === "keydown" || e.detail === 0;   // keyboard: move focus on to the key
       var done = function () {
         root.hidden = true;
@@ -837,6 +878,7 @@
         busy = false;
         if (byKeys) { try { icon.focus({ preventScroll: true }); } catch (x) { /* ignore */ } }
       };
+      if (swiped) { done(); return; }
       if (still()) { play(root, [{ opacity: 1 }, { opacity: 0 }], { duration: 200, easing: "ease-in" }).then(done, done); return; }
       // the button goes first, so only the paper is moving
       play(ok, [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "scale(0.92)" }], { duration: 180, easing: "ease-in" });
@@ -862,6 +904,7 @@
     function open(fromIcon) {
       if (busy) return;
       busy = true;
+      stepOn();
       var start = fromIcon && !still() ? centre(icon) : null;
       root.hidden = false;
       clearLayers();
@@ -875,6 +918,7 @@
         page.scrollTop = 0;
         hint();
         try { ok.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+        if (backed) { backed = false; close({}); }
       };
       if (!start) {
         // opened by itself (a first visit) or with reduced motion: the paper fades in and,
@@ -910,7 +954,10 @@
 
     // ?guide (the links from the guide's own pages, /guide/ and /fa/guide/) opens it straight away
     var ask = new URLSearchParams(location.search).has("guide");
-    if (seen() && !ask) icon.hidden = false;
+    if (seen() && !ask) {
+      icon.hidden = false;
+      if (stepped()) history.back();                 // (reloaded with the paper open: it isn't now)
+    }
     else setTimeout(function () { if (!flipped) open(false); }, 800);
   })();
 
@@ -929,7 +976,24 @@
     var ms = navigator.mediaSession;
     function set(action, fn) { try { ms.setActionHandler(action, fn); } catch (e) { /* unsupported action */ } }
     set("play", function () { engine.play(); });
-    set("pause", function () { engine.stop(); });
+    // (in the background a pause is often Safari's, not the listener's: another tab took the
+    // sound. It holds the radio, as a call does, instead of stopping it; see engine.hold)
+    // A pause that comes with the radio already stopped or held is a press to resume, in
+    // Chrome (Android's included, and Edge, Samsung Internet): there the page hears play and
+    // pause only from a person (a headset, the notification, a keyboard), never from the
+    // phone itself. Chrome tells the phone it's paused only once no player of the page is
+    // left counted as playing, and one left over after a pause (a stream crossfading out, the
+    // parked hum) kept it "playing": the first press after a pause came as pause again and
+    // did nothing, and resuming took two presses. (Not Safari or Firefox: they send pause on
+    // their own too, when another tab or app takes the sound, and that must not start it.)
+    var CHROMIUM = (function () { try { var u = navigator.userAgent; return /Chrome\/|Chromium\//.test(u) && !/iPhone|iPad|iPod/.test(u); } catch (e) { return false; } })();
+    // (an iPhone's and iPad's pause comes from the lock screen or a headset too: theirs to
+    // end. A Mac's Safari sends one when another tab takes the sound: that one comes back)
+    var BY_HAND = CHROMIUM || /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+    set("pause", function () {
+      if (CHROMIUM && (!engine.isOn() || engine.isHeld())) engine.play();
+      else if (!(document.hidden && engine.hold(BY_HAND))) engine.stop();
+    });
     set("stop", function () { engine.stop(); });
     // ⏭ dislikes the song, ⏮ likes it (the cover says which is which: a page can't put its own
     // buttons or icons in the notification, only the standard ones)
@@ -952,6 +1016,10 @@
   // title and artist, and an ON AIR mark, in the radio's own colours. The plain icon stays
   // as a fallback for systems that won't take a drawn picture.
   var metaShow = false, covers = {}, coverKeys = [], metaWant = "";
+  // a canvas kept in plain memory: these pictures are read back as files, and reading one off the
+  // graphics chip held the whole page up meanwhile (0.1-0.4 s at each new song on a slow phone,
+  // just as its name came up)
+  function plain2d(cv) { return cv.getContext("2d", { willReadFrequently: true }); }
   function cover(title, artist, show) {
     var key = title + "|" + artist + "|" + show;
     if (!covers[key]) covers[key] = draw(title, artist, show, key);
@@ -962,7 +1030,7 @@
       var img = new Image();
       img.onload = img.onerror = function () {
         try {
-          var N = 512, cv = document.createElement("canvas"), x = cv.getContext("2d");
+          var N = 512, cv = document.createElement("canvas"), x = plain2d(cv);
           cv.width = cv.height = N;
           var bg = x.createLinearGradient(0, 0, N, N);
           bg.addColorStop(0, "#f4efe6"); bg.addColorStop(1, "#e2d9ca");
@@ -999,7 +1067,7 @@
           }
           // (iPhones show small artwork more reliably: a 128 px copy goes along with it)
           var sm = document.createElement("canvas"); sm.width = sm.height = 128;
-          sm.getContext("2d").drawImage(cv, 0, 0, 128, 128);
+          plain2d(sm).drawImage(cv, 0, 0, 128, 128);
           var small = null;
           try { small = sm.toDataURL("image/png"); } catch (e) { /* ignore */ }
           cv.toBlob(function (b) {
@@ -1086,8 +1154,8 @@
         // it showed the flamingo icon instead)
         var cv = document.createElement("canvas"), sm = document.createElement("canvas");
         cv.width = cv.height = 512; sm.width = sm.height = 128;
-        cv.getContext("2d").drawImage(im, 0, 0, 512, 512);
-        sm.getContext("2d").drawImage(cv, 0, 0, 128, 128);
+        plain2d(cv).drawImage(im, 0, 0, 512, 512);
+        plain2d(sm).drawImage(cv, 0, 0, 128, 128);
         URL.revokeObjectURL(u);
         cv.toBlob(function (png) {
           if (!png || songCover !== mine) return;
@@ -1122,7 +1190,8 @@
     metaWant = key;
     set(null);
     var fonts = document.fonts && document.fonts.ready ? document.fonts.ready : Promise.resolve();
-    fonts.then(function () { return cover(title, artist, metaShow); }).then(function (u) {
+    // (the picture a moment later: the new song's name is on screen first)
+    fonts.then(function () { return new Promise(function (go) { setTimeout(go, 150); }); }).then(function () { return metaWant === key ? cover(title, artist, metaShow) : null; }).then(function (u) {
       if (u && metaWant === key) set(u);                 // (still the song on air)
     });
   }
