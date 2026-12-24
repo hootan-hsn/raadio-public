@@ -89,7 +89,8 @@
   engine.on("host", function (h) { setStatus("Trying another route…"); log.add("warn", "Switched to " + hosts.label(h)); });
   engine.on("track", function () { resetVote(); log.add("ok", "Connected via " + hosts.label()); });
   engine.on("codec", function (c) {
-    log.add(c === "opus" ? "ok" : "warn", c === "opus" ? "Opus stream" : "Opus not supported here, using MP3");
+    if (c === "direct") log.add("warn", "Stream kept stuttering here, playing the Icecast stream directly");
+    else log.add(c === "opus" ? "ok" : "warn", c === "opus" ? "Opus stream" : "Opus not supported here, using MP3");
     showQuality();
   });
 

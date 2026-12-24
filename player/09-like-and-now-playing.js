@@ -83,13 +83,41 @@
         updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
+    // A new song's name goes up the moment the song is heard here. That moment is checked
+    // again and again against the one this player is hearing (engine.heardAt), not worked out
+    // once from the delay: worked out once, it was this player's whole buffer whenever it was
+    // between jumps or not yet in step (latency() is 0 only while in step: after a skip's cut
+    // it was ~7 s, and ~30 s on a fed-in Opus stream), and the old name stayed up that long
+    // into the new song. A jump to the new song (a skip's cut, our own skip landing) now shows
+    // it at once. Returns false when the song is heard here already.
+    function whenHeard(d, ours) {
+      var at = engine.toDevice(d.started_at);
+      if (!ours && at - engine.heardAt() <= 0.2) return false;
+      pendingId = d.id;
+      clearTimeout(pendingTimer);
+      var give = Date.now() + 45000;                 // (at the latest: up to ~31 s behind, see feed)
+      (function check() {
+        if (pendingId !== d.id) return;
+        var left = at - engine.heardAt();
+        // (our skip: not before it has landed here, see landed)
+        if ((left <= 0.05 && !(ours && landing)) || Date.now() > give) { pendingId = null; show(d); return; }
+        pendingTimer = setTimeout(check, clamp(left * 1000, 50, 250));
+      })();
+      return true;
+    }
     // (waiting: the reply comes when something changes, see watch; its round trip says nothing
     // about the clocks, so it isn't used to set ours)
+    // (each ask has a time limit: one hanging on a connection that died under it (the phone
+    // asleep, the network changed) never answered, and the song's name and the skips stopped
+    // coming until the page was opened again. The server holds a waiting one up to 20 s)
     function poll(waiting) {
       var tSend = Date.now() / 1000, tRecv = 0;
-      return fetch(hosts.current() + CONFIG.NOW_PLAYING_PATH + "?t=" + Date.now() + (engine.isOn() ? "&on=1" : "") + (waiting ? "&v=" + npV + "&wait=1" : ""), { cache: "no-store" })
+      var ctrl = "AbortController" in window ? new AbortController() : null;
+      var limit = setTimeout(function () { if (ctrl) ctrl.abort(); }, waiting ? 35000 : 12000);
+      return fetch(hosts.current() + CONFIG.NOW_PLAYING_PATH + "?t=" + Date.now() + (engine.isOn() ? "&on=1" : "") + (waiting ? "&v=" + npV + "&wait=1" : ""), { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
         .then(function (r) { tRecv = Date.now() / 1000; if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
         .then(function (d) {
+          clearTimeout(limit);
           failedOnce = false;
           if (!d) return;
           if (typeof d.v === "number") npV = d.v;
@@ -104,18 +132,16 @@
           nextUp = d.next && d.next.title ? d.next : null;
           tuning.songs(d.id != null ? d.id + "|" + (d.title || "") : d.title, nextUp ? (nextUp.id != null ? nextUp.id + "|" : "") + nextUp.title : null);
           liveChat.set(d.live && d.live.room ? d.live : null);
+          if (typeof d.started_at === "number") engine.songAt(engine.toDevice(d.started_at));
           loadVibe(d);                     // the map is fetched early; it's lined up by time
           var isNew = d.id != null && d.id !== lastId && d.id !== pendingId;
           if (isNew && lastId !== null && engine.isOn() && typeof d.now === "number") {
-            // The server has moved on, but this listener still hears the previous song for a
-            // few seconds: show the new title when the new song actually starts here.
-            var wait = d.started_at + engine.latency() - d.now;
+            // The server has moved on, but this listener may still hear the previous song for a
+            // while: the new title goes up when the new song actually starts here.
             if (landedEarly && Date.now() - landedEarly < 20000) {
-              // (our skip already landed: just show the new title when the song starts here)
+              // (our skip: the reply said where it lands, and we're running there now)
               landedEarly = 0;
-              pendingId = d.id;
-              clearTimeout(pendingTimer);
-              pendingTimer = setTimeout(function () { pendingId = null; show(d); }, Math.min(Math.max(0, wait), 45) * 1000);
+              whenHeard(d, true);
               return;
             }
             if (skipping) {                // our skip: run through the old song's (muted) tail and land on the new one
@@ -126,16 +152,12 @@
               engine.rush(engine.toDevice(d.started_at), function () { skipFx.land(); pendingId = null; show(d); });
               return;
             }
-            if (wait > 0.2) {
-              pendingId = d.id;
-              clearTimeout(pendingTimer);
-              pendingTimer = setTimeout(function () { pendingId = null; show(d); }, Math.min(wait, 45) * 1000);   // (up to ~31 s behind: see feed)
-              return;
-            }
+            if (whenHeard(d, false)) return;
           }
           if (d.id === pendingId) return;  // still waiting for that one to be heard
           show(d);
         }).catch(function (err) {
+          clearTimeout(limit);
           if (waiting) throw err;                         // (watch tries again a little later)
           if (failedOnce) return;
           failedOnce = true;

@@ -10,6 +10,9 @@
 (function () {
   "use strict";
 
+  // (the page's "load", or at once when it has gone already)
+  function onPageLoad(fn) { if (document.readyState === "complete") setTimeout(fn, 0); else window.addEventListener("load", fn); }
+
   /* ---------------- Config ---------------- */
   var CONFIG = {
     // A pretend login for trying the studio: any name and password work, they never leave the
@@ -365,6 +368,9 @@
       // burst's size on paper, which for Opus is 1.5-2 s off, and the drift below took a
       // minute to make that up: the music ran ahead of the timeline after every reconnect)
       var due = audible(cur) ? heardDue(cur) : null;
+      // (still in what a skip cut out, the old song: the new one isn't heard yet)
+      var over = due != null ? cutOver(streamPos(cur)) : null;
+      if (over) { hc.el = null; return over.at + srv.off - 0.3; }
       var nowS = Date.now() / 1000, est = due != null ? due : nowS + edgeOf(cur) - bufDelay;
       if (!audible(cur)) { hc.el = null; return est; }
       var ct = cur.currentTime, t = performance.now();
@@ -405,7 +411,7 @@
       // where its clock starts: 0, or (Chrome, Opus) the encoder's clock at the burst's start
       el.addEventListener("loadeddata", function () {
         if (!el._t0 || el._feed) return;
-        el._ct0 = el.currentTime || 0;
+        el._ct0 = el._aimed ? 0 : el.currentTime || 0;                  // (already moved: see aimFirst)
         if (el._ogg && sideClock === null) sideClock = !(el._ct0 > 1);   // (on the encoder's clock: no need)
       });
       el.preload = "none";
@@ -597,6 +603,9 @@
       if (on === starving) return;
       starving = on;
       if (on) stallAt = Date.now();
+      // (standing still with audio in hand, fed in: this browser's hiccup, not a weak line. Counted
+      // as one, the second went down to Saver, and the count started over on the new stream)
+      if (on && !(cur._sought && performance.now() - cur._sought < 1500) && ahead(cur) > 1) { hiccup("stall"); if (cur._feed) stallAt = 0; }
       else if (stallAt) { if (!(cur._sought && performance.now() - cur._sought < 1500)) weak.stalled(Date.now() - stallAt); stallAt = 0; }
       emit(on ? "stall" : "flow");
     }
@@ -666,6 +675,7 @@
 
     function release(el) {
       if (el._feed) { el._feed.stop(); el._feed = null; }
+      el._stepping = el._running = el._aimed = el._gkIn = false;
       el._g0 = null;                   // (its side clock was for the stream it had: see openStream)
       el._stepping = false;
       try { el.pause(); } catch (e) { /* ignore */ }
@@ -715,9 +725,12 @@
     // Chrome plays an Opus stream on the encoder's own clock (Ogg granule positions), so
     // currentTime + clock is exactly the due time of what's playing, however much is buffered
     // or however big the burst really was (Opus's bitrate varies). Other players start at 0.
+    // (Less what the skips cut out since the encoder started. Left out, a few skips made every
+    // such player look like one that starts at 0: no longer in step, and its names and skips
+    // timed by a guess.)
     function onClock(el) {
       if (!el._ogg || srv.clock == null || !el._t0) return false;
-      var start = srv.clock + srv.off + el._ct0;                      // the burst's first sound
+      var start = srv.clock + srv.off + el._ct0 - cutsBefore(el._ct0);   // the burst's first sound
       return Math.abs(start - (el._t0 + el._edge0 - el._burst)) < Math.max(5, el._burst);
     }
     // The due time (on this device's clock) of the sound under the playhead; null = unknown.
@@ -750,6 +763,7 @@
     }
     function setPos(el, sp) {
       try { el.currentTime = el._feed || onClock(el) ? sp : sp - el._g0; } catch (e) { /* ignore */ }
+      el._seekCt = el.currentTime;                    // (where it landed: see stepIn)
       lastTime = 0;                                   // (the watchdog: a jump back isn't a stall)
     }
     // what the cuts before stream second sp took off the clock
@@ -760,6 +774,19 @@
       for (var i = 0; i < y.cuts.length; i++) if (y.cuts[i].to <= sp) z += y.cuts[i].shift;
       return z;
     }
+    // What a skip cuts out is still in the stream: a player that can't jump (Chrome playing the
+    // Icecast stream itself) comes past it. The cut whose cut-out part stream second `sp` is in,
+    // or (with `at`, a moment on this device's clock) the cut made then.
+    function cutOver(sp, at) {
+      var c = srv.sync ? srv.sync.cuts : [];
+      for (var i = 0; i < c.length; i++) if (at != null ? Math.abs(c[i].at + srv.off - at) < 1.5 : sp >= c[i].from && sp < c[i].to) return c[i];
+      return null;
+    }
+    // a skip's cut made in the last few seconds
+    function justCut() {
+      var n = Date.now() / 1000 - srv.off;
+      return !!srv.sync && srv.sync.cuts.some(function (c) { return n >= c.at - 0.5 && n < c.at + 4; });
+    }
     // where everyone is now (stream seconds)
     function syncTarget() {
       var y = srv.sync, now = Date.now() / 1000, z = y.before || 0;
@@ -767,17 +794,22 @@
       return now - srv.off - srv.clock + z;
     }
     var synced = false, nudging = false;
-    // Safari, and every browser on an iPhone or iPad (Safari underneath). Its playhead is read in
-    // coarse steps and each small jump or change of speed is heard there, so once in step it's
-    // left alone until it's off by seconds, or everyone jumps (a skip: lastCut)
-    var SAFARI = QUIET_IDLE || (function () {
+    // Safari never changes speed and never jumps mid-song: each change of speed was a glitch of a
+    // few ms, and each jump a skip; both were heard as gaps in the song. Heard and in step, being
+    // off by up to HOLD (a drift, or behind after a stall) waits for the next song change and is
+    // put right there with one jump, inside the blend, where it's hidden. Further off is a cut (a
+    // skip landing on a new song): at once. (A device's sound clock drifts ~0.1 s an hour at most;
+    // a stall leaves it behind by its length, so it plays on that far behind until the song ends.)
+    // Firefox playing a plain stream the same: it can't jump there (see runIn).
+    var HOLD = 3, songAtDev = null;
+    var IOS = QUIET_IDLE;
+    // (Chrome, Firefox and the rest on an iPhone are Safari underneath: they play as it does)
+    var SAFARI = IOS || (function () {
       var u = navigator.userAgent; return /Safari\//.test(u) && !/Chrome\/|Chromium|CriOS|FxiOS|EdgiOS|Edg\/|OPR\/|Android/.test(u);
     })();
-    var SAFARI_HOLD = 3, cutAtJump = 0;
-    function lastCut() {
-      var y = srv.sync, now = Date.now() / 1000, at = 0;
-      if (y) for (var i = 0; i < y.cuts.length; i++) if (y.cuts[i].at + srv.off <= now) at = Math.max(at, y.cuts[i].at);
-      return at;
+    function songChange() {
+      var n = Date.now() / 1000;
+      return songAtDev != null && n > songAtDev + 0.5 && n < songAtDev + 3;
     }
     function syncing() { return !!srv.sync && srv.clock != null && streamPos(cur) != null; }
     // ---- Firefox (Gecko) ----
@@ -800,7 +832,13 @@
     // the playhead has moved on from it. (Against the station's clock it held within 15 ms for
     // minutes with no correction at all, so jumps alone keep it in step.)
     var GECKO = typeof HTMLMediaElement !== "undefined" && typeof HTMLMediaElement.prototype.mozCaptureStream === "function";
-    var gk = null;                   // { el, sought, sp, w (when sp last moved), moved, at: [[w, sp - w]] }
+    // Coming back on screen (the app opened again), its readings are judged afresh: in the
+    // background its timers ran once a second or less, and the first readings after it hadn't
+    // caught up yet. Taken as the playhead, a stale one looked far behind and set off a jump,
+    // and the next, fresh, one jumped back: a skip and a repeat, heard just as the app opened
+    // (Firefox Focus on Android). So for 1.5 s nothing is judged, and once this stream has been
+    // in step on good readings (_gkIn), an unsure reading never sets off a jump.
+    var gk = null, gkBack = 0;       // gk: { el, sought, sp, w (when sp last moved), moved, at: [[w, sp - w]] }
     function geckoPos(el, sp, now) {
       var w = now / 1000, o = sp - w, best = -1e9, i;
       if (!gk || gk.el !== el || gk.sought !== el._sought) gk = { el: el, sought: el._sought, sp: sp, w: w, moved: !el._sought, at: [] };
@@ -814,6 +852,17 @@
       best = Math.max(best, o);
       return { sp: w + best, sure: w - gk.at[0][0] >= 0.25 };
     }
+    // Every device should make the same sound at the same moment, not just play the same
+    // moment: so each one plays that much ahead of what everyone hears as its own sound takes to
+    // reach the air (its speaker, or Bluetooth headphones' quarter of a second), when the
+    // browser says how long that is. And Opus in Chrome comes out 8.7 ms sooner than its
+    // currentTime says (measured against a station's clicks): it's held back by that much.
+    var OPUS_EARLY = 0.0087;
+    function soundLate(el) {
+      var l = typeof tuning !== "undefined" && tuning.outputLatency ? tuning.outputLatency() : 0;
+      var opus = !GECKO && !!el._ogg;
+      return Math.round((l - (opus ? OPUS_EARLY : 0)) * 1000) / 1000;
+    }
     setInterval(function () {
       if (!srv.sync || srv.clock == null || !wanted || connecting || held || fadeTimer || weak.op) return;
       var el = cur;
@@ -821,34 +870,51 @@
       var sp = streamPos(el);
       if (sp == null) { synced = false; return; }
       if (el._stepping || (SAFARI && el._g0 != null && el.seeking && performance.now() - (el._sought || 0) < 2000)) return;   // (see stepIn; a jump whose sound is still to come in)
-      var t = syncTarget(), now = performance.now(), g = null;
+      var t = syncTarget() + soundLate(el), now = performance.now(), g = null;
+      if (GECKO && now - gkBack < 1500) { gk = null; return; }
       if (GECKO && !(g = geckoPos(el, sp, now))) return;
       if (g) sp = g.sp;
       var err = sp - t;
       // (a jump is still landing. Firefox: until its playhead is read well, unless it's far off
       // with no jump of its own just before, as when the stream has just started)
-      if (g ? !g.sure && ((el._sought && now - el._sought < 3000) || Math.abs(err) < 0.5) : el._sought && now - el._sought < 400) return;
+      if (g ? !g.sure && (el._gkIn || (el._sought && now - el._sought < 3000) || Math.abs(err) < 0.5) : el._sought && now - el._sought < 400) return;
       // A jump lands a little late (the player has to start again from there), and by how much
       // differs: each one learns from the last, so the next lands on time. (Firefox: only from
       // an ordinary landing, not one where the playhead stood still for long.)
+      // From the lead that jump was aimed with (el._aim): the first one learnt from 0 instead of
+      // the default it used, so it came out ~50 ms short, and the next jump, a skip, landed that
+      // far behind and spent ~20 s on a speed change getting back
       if (el._sought && !el._learnt) {
         el._learnt = true;
-        if (Math.abs(err) < (g ? 0.15 : 0.5)) el._lead = clamp((el._lead || 0) - err, -0.1, 0.4);
+        if (Math.abs(err) < (g ? 0.15 : 0.5)) el._lead = clamp((el._aim != null ? el._aim : el._lead || 0) - err, -0.1, 0.4);
       }
-      if (SAFARI && synced && Math.abs(err) <= SAFARI_HOLD && lastCut() === cutAtJump) return;
-      if (Math.abs(err) > 0.06) {
+      var run = plainGecko(el);                             // (no jumps there: see runIn)
+      var holds = synced && (SAFARI || run);                // (see HOLD)
+      if (holds && Math.abs(err) > 0.03 && Math.abs(err) <= HOLD && !(songChange() && el._songJump !== songAtDev)) {
+        if (nudging) { nudging = false; try { el.playbackRate = 1; } catch (e) { /* ignore */ } }
+        return;
+      }
+      if (Math.abs(err) > (holds ? 0.03 : 0.06)) {
         // off by more than a hair (just started, a cut, back from a stall): jump there, if it's
         // in hand. (Not in hand: what everyone hears now never came here, or a relay sends
         // too little; it plays on by itself.)
         // (what's in hand is on the player's own clock. Safari counts plain Opus from 0: taken as
         // the stream's own time, nothing was ever in hand there, so an iPhone stayed ~4 s behind
-        // everyone, and after a skip it played the old song to its end. Not Firefox: there a jump
-        // in a plain stream hangs, silent, for ~14 s)
-        var tt = t - (el._feed || onClock(el) || GECKO ? 0 : el._g0);
+        // everyone, and after a skip it played the old song to its end)
+        var tt = t - (el._feed || onClock(el) ? 0 : el._g0);
         var b = el.buffered;
         if (b.length && tt >= b.start(0) && tt <= bufferedEnd(el) - 0.5) {
-          cutAtJump = lastCut();
-          setPos(el, t + (el._lead != null ? el._lead : el._feed ? 0.03 : seekLead));
+          if (holds) el._songJump = songAtDev;               // (once per song change: see HOLD)
+          if (synced && !justCut()) hiccup("jump");             // (a skip's jump isn't one)
+          if (run && err > 1) {                  // (ahead of everyone: a new stream is there sooner than waiting)
+            synced = false;
+            try { el.muted = true; } catch (e) { /* ignore */ }
+            emit("settling"); connect("resync");
+            return;
+          }
+          if (run) { runIn(el); return; }
+          el._aim = el._lead != null ? el._lead : el._feed ? 0.03 : seekLead;
+          setPos(el, t + el._aim);
           el._sought = now; el._learnt = false;
           if (!synced) emit("synced", { by: err });
           synced = true;
@@ -857,14 +923,16 @@
         return;
       }
       synced = true;
-      if (SAFARI) { cutAtJump = lastCut(); return; }
-      if (g) return;                                         // (Firefox never changes speed: see geckoPos)
+      if (g && g.sure) el._gkIn = true;
+      if (SAFARI || g) return;                               // (neither changes speed: see HOLD, geckoPos)
       // a few hundredths off (the devices' sound clocks run a hair apart): 0.2% faster or
       // slower until it's back (a pitch change of 3 cents, too small to hear: a semitone is 100)
-      if (!nudging && Math.abs(err) > 0.012) nudging = true;
-      else if (nudging && Math.abs(err) < 0.004) nudging = false;
+      // (from 5 ms off, to within 2 ms: devices side by side heard a 12 ms difference as the
+      // start of an echo. The pitch is set once, not at each change)
+      if (!nudging && Math.abs(err) > 0.005) nudging = true;
+      else if (nudging && Math.abs(err) < 0.002) nudging = false;
       var r = nudging && rateWorks ? (err > 0 ? 0.998 : 1.002) : 1;
-      if (r !== 1) { try { el.preservesPitch = false; el.webkitPreservesPitch = false; el.mozPreservesPitch = false; } catch (e) { /* ignore */ } }
+      if (r !== 1 && !el._pitchSet) { el._pitchSet = true; try { el.preservesPitch = false; el.webkitPreservesPitch = false; el.mozPreservesPitch = false; } catch (e) { /* ignore */ } }
       if (el.playbackRate !== r) { try { el.playbackRate = r; } catch (e) { /* ignore */ } }
     }, 50);
 
@@ -909,14 +977,16 @@
     }
     function openStream(el, url) {
       if (el._feed) { el._feed.stop(); el._feed = null; }
-      el._req = Date.now() / 1000; el._g0 = null;
+      el._req = Date.now() / 1000; el._g0 = null; el._g0Due = false;
       if (useMSE && /\.opus/.test(url)) { feed(el, url); return; }
       el.src = url;
       if (sideClock === false || !/\.opus/.test(url) || !window.fetch || !window.AbortController) return;
       var src = el.src, ctrl = new AbortController(), buf = new Uint8Array(0), over = false;
+      el._g0Due = true;                       // (its clock is on its way)
       function done(g) {
         if (over) return;
         over = true;
+        if (el.src === src) el._g0Due = false;
         try { ctrl.abort(); } catch (e) { /* ignore */ }
         if (g != null && el.src === src) el._g0 = g;
       }
@@ -1039,6 +1109,21 @@
     // lined-up quality switches and the timeline all work as before, and skips land sooner.
     // Safari takes the Ogg as it comes; Chrome and Firefox take Opus only in WebM, so the page
     // repackages it (OggToWebm). Not on iPhone (no Media Source there). ?mse=0 turns it off.
+    // Firefox on Android (Firefox, Firefox Focus: GeckoView) stutters on a stream fed in by the
+    // page (heard on a phone in Firefox Focus; with ?mse=0 it played smoothly). There it plays
+    // the Icecast stream itself. ?mse=1 to test.
+    var GECKO_ANDROID = (function () {
+      try {
+        return /Android/i.test(navigator.userAgent) && typeof HTMLMediaElement.prototype.mozCaptureStream === "function";
+      } catch (e) { return false; }
+    })();
+    var mseParam = (function () {
+      try { return new URLSearchParams(location.search).get("mse"); } catch (e) { return null; }
+    })();
+    // Any other browser where the fed stream kept hiccuping (see stutter) is remembered, and
+    // plays the Icecast stream itself for 30 days. ?mse=1 still tests the fed stream.
+    var directUntil = +store.get("raadio.direct", 0) || 0;
+    var DIRECT = Date.now() < directUntil && mseParam !== "1";
     var MSE_TYPE = (function () {
       try {
         if (!(window.MediaSource && window.fetch && window.ReadableStream && window.AbortController)) return null;
@@ -1049,12 +1134,34 @@
     })();
     var useMSE = (function () {
       try {
-        var p = new URLSearchParams(location.search).get("mse");
-        if (p === "0" || p === "1") return p === "1" && !!MSE_TYPE;
-        return !!MSE_TYPE && !(/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
+        if (mseParam === "0" || mseParam === "1") return mseParam === "1" && !!MSE_TYPE;
+        return !!MSE_TYPE && !GECKO_ANDROID && !DIRECT && !(/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
       } catch (e) { return false; }
     })();
     var mseWorked = false;
+    // Stutter check: a stream the page feeds in can hiccup on a device whose browser plays it
+    // badly (Firefox on Android did; a coarse or jittery clock, from privacy settings say, does
+    // the same), while the stream the browser fetches itself plays smoothly. A hiccup is the
+    // playhead stopping with audio still in hand (not a weak line: that runs dry), or a jump
+    // to get back in step after it had been in step (not in a stream's first 10 s: a start or a
+    // skip settling in). Four within a minute and this device
+    // plays the Icecast stream itself, from now and for 30 days (directUntil).
+    var stutter = { at: [], gone: false };
+    function hiccup(why) {
+      var now = Date.now();
+      if (stutter.gone || mseParam === "1" || !cur._feed || !navigator.onLine || now / 1000 - (cur._req || 0) < 10) return;
+      if (stutter.at.length && now - stutter.at[stutter.at.length - 1] < 2000) return;   // (one hiccup: a stall and the jump after it)
+      stutter.at.push(now);
+      while (now - stutter.at[0] > 60000) stutter.at.shift();
+      emit("hiccup", { why: why, n: stutter.at.length });
+      if (stutter.at.length < 4) return;
+      stutter.gone = true;
+      directUntil = now + 30 * 864e5;
+      store.set("raadio.direct", directUntil);
+      useMSE = false;
+      emit("codec", "direct");
+      connect("stutter");
+    }
     var MSE_NEED = 1.5;              // seconds in hand a skip lands with (Safari plays on with less)
     // When the connection breaks (a tunnel, a lift, a phone between masts) the music plays on
     // from what's in hand while the feed quietly connects again. Icecast hands every new
@@ -1341,7 +1448,9 @@
       var mine = stuckTry = function (now) { if (now || Date.now() - lastData > 2000) fail("timeout"); };
       function cleanup() { if (stuckTry === mine) stuckTry = null; clearTimeout(timer); el.removeEventListener("canplay", ok); el.removeEventListener("error", bad); el.removeEventListener("progress", onData); }
       function ok() {
-        if (settled) return; settled = true; cleanup();
+        if (settled) return;
+        if (aimT) { if (!startAt) startAt = performance.now(); return; }     // (see aimFirst)
+        settled = true; cleanup();
         if (my !== gen) { if (el._try === my) release(el); return; }
         ready(my, el, reason);
       }
@@ -1398,6 +1507,44 @@
         var early = el.play();
         if (early && early.catch) early.catch(function () { /* promote plays it again */ });
       }
+      // An iPhone's Opus, starting: Safari gets the start of the stream's burst ready, ~4 s behind
+      // everyone, and only then jumps into step (stepIn), 0.3 s more. So it's pointed at the
+      // right moment as soon as the stream says where it is, before it plays at all, and
+      // started when that moment comes. Paused and not muted: only then does Safari finish a
+      // seek in a stream that was never heard. On a slow line that moment may take long to come
+      // in: after 1.5 s it plays from the start of what it has, as before. (Not from the lock
+      // screen: there the page's timers come once a second, too seldom to start it on time.)
+      var aim = null, startAt = 0, aimT = IOS && useOpus && !el._feed && !audible(cur) && !document.hidden ? setInterval(aimFirst, 15) : 0;
+      function aimFirst() {
+        var now = performance.now();
+        if (settled || my !== gen) { clearInterval(aimT); aimT = 0; return; }
+        var can = el._g0 != null && srv.sync && srv.clock != null && el.readyState >= 1 && !onClock(el);
+        var t = can ? syncTarget() + soundLate(el) - el._g0 : 0;
+        if (!aim) {
+          if (can && t > 0.3) {
+            aim = { from: now, pos: t + 0.25 };
+            el._aimed = true;
+            try { el.pause(); el.muted = false; el.currentTime = aim.pos; } catch (e) { /* ignore */ }
+          } else if (startAt && (can || now - startAt > 300)) { clearInterval(aimT); aimT = 0; ok(); }
+          return;
+        }
+        if (aim.back || now - aim.from > 1500) {
+          if (!aim.back) { aim.back = now; try { el.currentTime = 0; } catch (e) { /* ignore */ } }
+          else if (el.readyState >= 3 && !el.seeking) { clearInterval(aimT); aimT = 0; ok(); }
+          return;
+        }
+        // (a seek made right after another is now and then dropped, and then it says it's
+        // seeking for good: asked again after 0.3 s)
+        var lost = aim.near && el.seeking && now - aim.near > 300;
+        if (!lost && (el.seeking || el.readyState < 3)) return;
+        var left = aim.pos - t - IPHONE_START;                          // (s until it has to start)
+        if (lost || left > 0.12 || left < -0.04) {                      // (in hand now: a seek there takes ~25 ms)
+          aim.near = now; aim.pos = t + IPHONE_START + 0.06;
+          try { el.currentTime = aim.pos; } catch (e) { /* ignore */ }
+          return;
+        }
+        if (left <= 0.015) { clearInterval(aimT); aimT = 0; ok(); }
+      }
       if ((warmed || el._feed) && el.readyState >= 3) ok();   // already had enough while the finger was down
     }
 
@@ -1442,7 +1589,7 @@
       ducked = !!on;
       if (!cur.getAttribute("src")) return;
       if (canFade) {
-        try { cur.muted = false; } catch (e) { /* ignore */ }
+        try { cur.muted = !!cur._running; } catch (e) { /* ignore */ }
         // (down at once: the run through the tail may begin straight away, and a stream
         // that's heard must never change speed; back up gently)
         if (on) { clearInterval(volTimer); volTimer = 0; try { cur.volume = WHISPER; } catch (e) { /* ignore */ } }
@@ -1462,29 +1609,78 @@
     }
 
     // Opus in Safari, coming in: from its burst's start into step with everyone, under the tuning
-    // sound. Only once the stream moves: a seek made while it's starting (or muted, not heard
-    // yet) is dropped by Safari, which then says it's seeking for good.
+    // sound. The sync did it once it had that moment in hand, ~2 s into the music: a jump, heard.
+    // Only once the stream moves: a seek made while it's starting (or muted, not heard yet) is
+    // dropped by Safari, which then says it's seeking for good (seen in its log, iOS 27).
+    // Firefox hangs on a jump in a plain stream (silent for ~14 s), but plays one at any speed:
+    // at 16x it gets through 6 s of music in 0.4 s. So there it's run forward, muted, under the
+    // tuning sound, until it's where everyone is, and heard only then, at its own speed. (Its
+    // playhead is read in 40 ms steps: slower the nearer it gets, then 0.3 s at 1x to see where
+    // it really is, see geckoPos. It's heard from the start of that: it's nearly always right
+    // then. Found to be off, it goes quiet again and is put right.) In the background its timers
+    // come once a second: each run is spread over the time until the next.
+    function plainGecko(el) { return GECKO && !!el && !el._feed && !!el._ogg && el._g0 != null && !onClock(el); }
+    function runIn(el) {
+      var my = gen, s0 = performance.now(), last = s0, calm = 0, tries = 0, live = false;
+      function quiet() { el._running = true; el.muted = true; }
+      function heard() {
+        el._running = false;
+        el.muted = ducked && !canFade;
+        if (live) return;
+        live = true; lastTime = 0;
+        emit("state", "live"); emit("flow");
+      }
+      el._stepping = true; quiet();
+      var w = setInterval(function () {
+        var now = performance.now(), dt = now - last, sp = streamPos(el); last = now;
+        var over = my !== gen || cur !== el || !wanted || interrupted;
+        if (!over && el._g0Due && now - s0 < 1500) return;                 // (its clock is on its way)
+        if (!over && sp != null && srv.sync && now - s0 < 8000) {
+          if (!calm) { el._sought = now; el._learnt = true; }              // (running dry on the way isn't a stall)
+          var t = syncTarget() + soundLate(el), d = t - sp;
+          if (calm) {
+            var g = geckoPos(el, sp, now);
+            if (!g || !g.sure) return;
+            d = t - g.sp;
+            if (Math.abs(d) > 0.05 && ++tries < 5) { calm = 0; quiet(); setRate(el, clamp(1 + d / Math.max(0.2, dt / 1000), 0.0625, 16)); return; }
+          } else {
+            if (Math.abs(d) > 0.06) { setRate(el, clamp(1 + d / Math.max(0.1, dt * 1.2 / 1000), 0.0625, 16)); return; }
+            setRate(el, 1); calm = 1; heard();
+            return;
+          }
+        }
+        clearInterval(w);
+        setRate(el, 1);
+        el._stepping = el._running = false;
+        if (over) return;
+        el._gkIn = true; synced = true;
+        heard();
+      }, 20);
+      emit("settling");
+    }
     function stepIn(my, el) {
+      if (GECKO) { runIn(el); return; }
+      emit("settling");
       var s0 = performance.now(), sought = 0, c0 = el.currentTime;
       var w = setInterval(function () {
         var now = performance.now(), sp = streamPos(el);
         var over = my !== gen || cur !== el || !wanted || interrupted;
         if (!over && sp != null && srv.sync && now - s0 < 6000) {
           if (el.seeking ? sought && now - sought < 2000 : el.currentTime < (sought ? el._seekCt : c0) + 0.03) return;
-          if (el.seeking || Math.abs(sp - syncTarget()) > 0.2) {
+          if (el.seeking || Math.abs(sp - syncTarget() - soundLate(el)) > 0.2) {
             // (a slow line: that moment may not be here yet. A jump there sat silent until it was,
             // 11 s once; so the music plays on from where it is, and the sync jumps once it can)
-            if (syncTarget() - el._g0 <= bufferedEnd(el) - 0.5) {
-              setPos(el, syncTarget() + seekLead);
+            if (syncTarget() + soundLate(el) - el._g0 <= bufferedEnd(el) - 0.5) {
+              setPos(el, syncTarget() + soundLate(el) + seekLead);
               sought = el._sought = now; el._learnt = true;
               return;
             }
-            if (now - s0 < 1000) return;
+            if (!el._aimed && now - s0 < 1000) return;
           }
         }
         clearInterval(w);
         el._stepping = false;
-        if (!over) { cutAtJump = lastCut(); emit("state", "live"); }
+        if (!over) emit("state", "live");
       }, 20);
     }
 
@@ -1497,8 +1693,12 @@
       el.muted = ducked && !canFade;
       el.volume = ducked ? (canFade ? WHISPER : 1) : fade ? WHISPER : (soft && canFade ? 0.15 : 1);   // (mid-skip: stays down; fading in: from a whisper, see quietStart)
       // (Opus in Safari starts where its burst does, ~4 s behind everyone: see stepIn)
-      var aimed = SAFARI && !GECKO && !el._feed && el._g0 != null && !!srv.sync && srv.clock != null && !onClock(el) && syncTarget() - el._g0 > 0.3;
-      if (aimed) el._stepping = true;
+      // (Firefox: the same, silent till then: see runIn. Also while its clock is still on its way:
+      // played meanwhile, it was half a second of old music, then silence and the run)
+      var aimed = false;
+      if (GECKO && el._g0Due && !el._feed && srv.sync && srv.clock != null) { aimed = el._stepping = el._running = el.muted = true; }
+      else if ((SAFARI || GECKO) && !el._feed && el._g0 != null && srv.sync && srv.clock != null && !onClock(el) &&
+               syncTarget() - el._g0 > 0.3) { aimed = true; el._stepping = true; if (GECKO) el._running = el.muted = true; }
       var p = el.play(), settled = false;
       // The phone may neither start the sound nor refuse it (during a phone call, some just
       // never answer). Waiting on that left the player stuck "connecting", and the next tap
@@ -1662,16 +1862,22 @@
       // the moment under the playhead, straight from the stream (see heardDue()), so it stays
       // exact while the speed changes
       function heard() { var h = heardDue(el); return h != null ? h : heardAt(); }
-      var need = safeLag(el);
+      // (MP3 lands ~0.25 s short of what it asks for here, and that stalled it a few seconds later)
+      var need = safeLag(el) + (el._ogg ? 0 : 0.25);
       var aim = at - 0.12;                                 // (a hair early: the hush between the songs)
       var limit = Math.max(0, at - heard()) + need + 4;    // seconds; at worst
-      var probe = null, seeked = 0;
+      var probe = null, seeked = 0, longer = false;
       rushTimer = setInterval(function () {
+        // (what the skip cut out comes first: without counting it, the skip landed where the
+        // cut began, and the old song's last half minute played on under the new one's name)
+        var sp = streamPos(el), cut = sp != null ? cutOver(0, at) : null;
+        if (cut && sp >= cut.to) cut = null;
+        if (cut && !longer) { longer = true; limit += cut.to - cut.from; }
         if (el !== cur || !wanted || Date.now() - t0 > limit * 1000) { finish(); return; }
-        var left = aim - heard();
+        var left = cut ? cut.to - sp - 0.12 : aim - heard();
         // (the side clock: Safari. Fed in: the new song may be ~28 s ahead in the buffer, too
         // far to run up to in time even at 8x, and a fed-in stream seeks within it at once)
-        if (!rateWorks || el._feed || (el._ogg && el._g0 != null)) {
+        if (!rateWorks || el._feed || (el._ogg && el._g0 != null && !onClock(el))) {
           if (seeked) { if (el.currentTime > seeked + 0.1) finish(); return; }   // (playing on from there: landed)
           if (left <= 0.3) { finish(); return; }
           var to = el.currentTime + left;
@@ -1689,6 +1895,7 @@
         } else probe = null;
         var have = lag(el);
         if (have < 0) have = ahead(el);
+        else if (cut) have += cut.shift;
         if (left <= 0.02 && have >= need - 0.1) { finish(); return; }
         // play `left` seconds in the time it takes `have` to grow to `need` on landing:
         // rate r gets there in left/r s, by which time have + left/r - left has arrived
@@ -1794,7 +2001,7 @@
         var hc0 = heardDue(cur), ho = heardDue(op);
         if (hc0 == null || ho == null || op.readyState < 2 || !hasClock(op)) return;
         var d = hc0 - ho;
-        if (!onClock(op)) {
+        if (!onClock(op) && !GECKO) {
           // (Safari won't change speed: it's lined up by seeking instead. Ahead of the music, it
           // waits paused until the music gets there; then it jumps to the very moment that's
           // playing, within the burst it already has. Safari's playhead moves in steps of up
@@ -1872,13 +2079,24 @@
           hist = []; ok = 0;
           return;
         }
+        if (op._feed || GECKO) {
+          // (fed in, Safari's playhead readings still come a few hundredths late at random: the
+          // latest of the last half second's says where each one is, and 20 ms is as near as
+          // they tell; inaudible under the long crossfade. Firefox's come in 40 ms steps.)
+          var tS = Date.now() / 1000;
+          hist.push([tS, hc0 - tS, ho - tS]);
+          while (tS - hist[0][0] > 0.5) hist.shift();
+          var mc2 = -1e9, mo2 = -1e9;
+          hist.forEach(function (x) { mc2 = Math.max(mc2, x[1]); mo2 = Math.max(mo2, x[2]); });
+          d = mc2 - mo2; near = 0.02;
+        }
         if (Math.abs(d) < near) {
           setRate(op, 1);
           if (++ok >= 6) swap();
           return;
         }
         ok = 0;
-        setRate(op, clamp(1 + d * 2.5, 0.5, 4));
+        setRate(op, clamp(1 + d * 2.5, 0.5, GECKO ? 16 : 4));
       }, 50);
     }
 
@@ -1949,9 +2167,9 @@
     document.addEventListener("visibilitychange", function () {
       // (a skip carries on in the background: nothing in it is muted, see skipDuck)
       if (document.hidden && wanted) {
-        try { if (cur.muted && !ducked) cur.muted = false; } catch (e) { /* ignore */ }
+        try { if (cur.muted && !ducked && !cur._running) cur.muted = false; } catch (e) { /* ignore */ }
       }
-      if (document.visibilityState === "visible") bgTries = 0;
+      if (document.visibilityState === "visible") { bgTries = 0; gkBack = performance.now(); }
       if (wanted && interrupted && asked) return;      // (they paused it: it waits for them)
       if (document.visibilityState === "visible" && wanted && interrupted && heldPlayer()) probeSoon();
       else if (document.visibilityState === "visible" && wanted && !connecting && !audible(cur)) connect("resume");
@@ -1991,6 +2209,10 @@
       toDevice: function (t) { return t + srv.off; },
       dbg: function () { var el = cur; return { sp: streamPos(el), target: srv.sync && srv.clock != null ? syncTarget() : null, synced: synced, lag: lag(el), safe: safeLag(el), onClock: onClock(el), ct0: el._ct0, ct: el.currentTime, edge0: el._edge0, burst: el._burst, srv: srv, delay: CONFIG.SERVER_DELAY_S, src: el.src, rate: el.playbackRate}; },
       isOn: function () { return wanted; },
+      silence: function () { return keep.src; },      // (a second of nothing: may a page start its sound here?)
+      songAt: function (at) { songAtDev = at; },       // (when the newest song starts on this device's clock: see HOLD)
+      // Firefox, silent on its way into step (see runIn)
+      isRunning: function () { return !!cur._running; },
       // (another address is used now: a try still waiting on the old one starts over on it)
       moved: function () { if (connecting && stuckTry) { kicked = true; stuckTry(true); kicked = false; } },
       isPaused: function () { return !!interrupted || !audible(cur); },
@@ -2008,7 +2230,7 @@
       // the tuner: start the next stream quietly / swell it up / dip it under the static
       setSoft: function (on) { soft = !!on; },
       // silence the stream at once / bring it back (works on iPhone too, unlike volume)
-      mute: function (on) { try { cur.muted = !!on || (ducked && !canFade); } catch (e) { /* ignore */ } },
+      mute: function (on) { try { cur.muted = !!on || !!cur._running || (ducked && !canFade); } catch (e) { /* ignore */ } },
       swell: function (ms) { if (audible(cur) && !ducked) rampVol(cur, Math.min(cur.volume, 0.15), 1, ms); },
       skipDuck: skipDuck,
       quality: function () { return quality; },
@@ -2316,6 +2538,8 @@
     // the music stops reaching us for a moment (slow or dropped connection): tune around
     // instead of going silent, and land back on it when it flows again
     engine.on("stall", function () { start(0.9); });
+    // a stream starting silent until it's in step (see runIn, stepIn): tune meanwhile
+    engine.on("settling", function () { start(0.9); });
     engine.on("flow", function () { if (!mergeTimer) merge(900); });
     engine.on("state", function (st) {
       if (st === "connecting") start();
@@ -2329,6 +2553,12 @@
       else if (!document.hidden && ctx && on && ctx.state !== "running") { try { var r = ctx.resume(); if (r && r.catch) r.catch(function () {}); } catch (e) { /* ignore */ } }
     });
     return { start: start, stop: stop, skip: skip,
+      // how long this device takes to get sound out of its speaker (Bluetooth: a quarter of a
+      // second or so), when the browser says; 0 when it doesn't
+      outputLatency: function () {
+        var l = ctx && typeof ctx.outputLatency === "number" ? ctx.outputLatency : 0;
+        return l > 0 && l < 0.5 ? l : 0;
+      },
              // which song is playing and which comes next (from /now-playing), to tune to
              songs: function (now, next) { songNow = now || null; songNext = next || null; },
              quiet: function (on) { quiet = !!on; if (on) { clearTimeout(mergeTimer); mergeTimer = 0; stop(); } } };
@@ -2400,8 +2630,10 @@
     }
     function end(ms) {
       if (!active) return;
-      active = false;
       clearTimeout(guard);
+      // (Firefox gets to the new song a moment after the rest: the tuning sound lasts till then)
+      if (engine.isRunning()) { guard = setTimeout(function () { end(ms); }, 50); return; }
+      active = false;
       engine.skipDuck(false);
       stopBed(ms);
     }
@@ -2515,7 +2747,8 @@
   engine.on("host", function (h) { setStatus("Trying another route…"); log.add("warn", "Switched to " + hosts.label(h)); });
   engine.on("track", function () { resetVote(); log.add("ok", "Connected via " + hosts.label()); });
   engine.on("codec", function (c) {
-    log.add(c === "opus" ? "ok" : "warn", c === "opus" ? "Opus stream" : "Opus not supported here, using MP3");
+    if (c === "direct") log.add("warn", "Stream kept stuttering here, playing the Icecast stream directly");
+    else log.add(c === "opus" ? "ok" : "warn", c === "opus" ? "Opus stream" : "Opus not supported here, using MP3");
     showQuality();
   });
 
@@ -2807,6 +3040,9 @@
   var voteTimer = 0;
   var nowPlaying = { poll: function () {} };
   var skipping = 0;                      // a skip we caused, until the new song's start is known
+  // (while our skip is still running up to its moment: the new song's name waits for it, see whenHeard)
+  var landing = null;
+  function landed() { var l = landing; landing = null; if (l) l.forEach(function (fn) { fn(); }); }
   var landedEarly = 0;                   // ...or landed already, on the moment the vote's reply gave
   var voteState = { votes: 0, needed: 2 };   // from the last now-playing
   var nextUp = null;                         // the song lined up next, once the server has it
@@ -2910,7 +3146,8 @@
           var landsAt = typeof data.lands_at === "number" && data.lands_at > 0 ? data.lands_at : 0;
           if (landsAt) {
             skipping = 0; landedEarly = Date.now();
-            engine.rush(engine.toDevice(landsAt), function () { skipFx.land(); });
+            landing = [];
+            engine.rush(engine.toDevice(landsAt), function () { landed(); skipFx.land(); });
             [0, 2500, 4500].forEach(function (ms) { setTimeout(function () { nowPlaying.poll(); }, ms); });
           } else {
             // (an older server: ask for the new song's exact start time straight away, and a few more times)
@@ -4728,13 +4965,41 @@
         updateMeta(lastTitle, d.artist || "Raadio", !!d.show);
       }
     }
+    // A new song's name goes up the moment the song is heard here. That moment is checked
+    // again and again against the one this player is hearing (engine.heardAt), not worked out
+    // once from the delay: worked out once, it was this player's whole buffer whenever it was
+    // between jumps or not yet in step (latency() is 0 only while in step: after a skip's cut
+    // it was ~7 s, and ~30 s on a fed-in Opus stream), and the old name stayed up that long
+    // into the new song. A jump to the new song (a skip's cut, our own skip landing) now shows
+    // it at once. Returns false when the song is heard here already.
+    function whenHeard(d, ours) {
+      var at = engine.toDevice(d.started_at);
+      if (!ours && at - engine.heardAt() <= 0.2) return false;
+      pendingId = d.id;
+      clearTimeout(pendingTimer);
+      var give = Date.now() + 45000;                 // (at the latest: up to ~31 s behind, see feed)
+      (function check() {
+        if (pendingId !== d.id) return;
+        var left = at - engine.heardAt();
+        // (our skip: not before it has landed here, see landed)
+        if ((left <= 0.05 && !(ours && landing)) || Date.now() > give) { pendingId = null; show(d); return; }
+        pendingTimer = setTimeout(check, clamp(left * 1000, 50, 250));
+      })();
+      return true;
+    }
     // (waiting: the reply comes when something changes, see watch; its round trip says nothing
     // about the clocks, so it isn't used to set ours)
+    // (each ask has a time limit: one hanging on a connection that died under it (the phone
+    // asleep, the network changed) never answered, and the song's name and the skips stopped
+    // coming until the page was opened again. The server holds a waiting one up to 20 s)
     function poll(waiting) {
       var tSend = Date.now() / 1000, tRecv = 0;
-      return fetch(hosts.current() + CONFIG.NOW_PLAYING_PATH + "?t=" + Date.now() + (engine.isOn() ? "&on=1" : "") + (waiting ? "&v=" + npV + "&wait=1" : ""), { cache: "no-store" })
+      var ctrl = "AbortController" in window ? new AbortController() : null;
+      var limit = setTimeout(function () { if (ctrl) ctrl.abort(); }, waiting ? 35000 : 12000);
+      return fetch(hosts.current() + CONFIG.NOW_PLAYING_PATH + "?t=" + Date.now() + (engine.isOn() ? "&on=1" : "") + (waiting ? "&v=" + npV + "&wait=1" : ""), { cache: "no-store", signal: ctrl ? ctrl.signal : undefined })
         .then(function (r) { tRecv = Date.now() / 1000; if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
         .then(function (d) {
+          clearTimeout(limit);
           failedOnce = false;
           if (!d) return;
           if (typeof d.v === "number") npV = d.v;
@@ -4749,18 +5014,16 @@
           nextUp = d.next && d.next.title ? d.next : null;
           tuning.songs(d.id != null ? d.id + "|" + (d.title || "") : d.title, nextUp ? (nextUp.id != null ? nextUp.id + "|" : "") + nextUp.title : null);
           liveChat.set(d.live && d.live.room ? d.live : null);
+          if (typeof d.started_at === "number") engine.songAt(engine.toDevice(d.started_at));
           loadVibe(d);                     // the map is fetched early; it's lined up by time
           var isNew = d.id != null && d.id !== lastId && d.id !== pendingId;
           if (isNew && lastId !== null && engine.isOn() && typeof d.now === "number") {
-            // The server has moved on, but this listener still hears the previous song for a
-            // few seconds: show the new title when the new song actually starts here.
-            var wait = d.started_at + engine.latency() - d.now;
+            // The server has moved on, but this listener may still hear the previous song for a
+            // while: the new title goes up when the new song actually starts here.
             if (landedEarly && Date.now() - landedEarly < 20000) {
-              // (our skip already landed: just show the new title when the song starts here)
+              // (our skip: the reply said where it lands, and we're running there now)
               landedEarly = 0;
-              pendingId = d.id;
-              clearTimeout(pendingTimer);
-              pendingTimer = setTimeout(function () { pendingId = null; show(d); }, Math.min(Math.max(0, wait), 45) * 1000);
+              whenHeard(d, true);
               return;
             }
             if (skipping) {                // our skip: run through the old song's (muted) tail and land on the new one
@@ -4771,16 +5034,12 @@
               engine.rush(engine.toDevice(d.started_at), function () { skipFx.land(); pendingId = null; show(d); });
               return;
             }
-            if (wait > 0.2) {
-              pendingId = d.id;
-              clearTimeout(pendingTimer);
-              pendingTimer = setTimeout(function () { pendingId = null; show(d); }, Math.min(wait, 45) * 1000);   // (up to ~31 s behind: see feed)
-              return;
-            }
+            if (whenHeard(d, false)) return;
           }
           if (d.id === pendingId) return;  // still waiting for that one to be heard
           show(d);
         }).catch(function (err) {
+          clearTimeout(limit);
           if (waiting) throw err;                         // (watch tries again a little later)
           if (failedOnce) return;
           failedOnce = true;
@@ -8315,6 +8574,65 @@
     });
   }
   if (!navigator.onLine) { setState("offline"); setStatus("Offline — music resumes when you reconnect"); }
+  // A phone short of memory closes the page, or the whole browser, with the music on. No event
+  // comes first; what tells is a note kept while the radio's on, gone when it's stopped or
+  // paused, or the page is left the usual way. Found at the start (within half an hour), the
+  // music carries on by itself where the browser lets a page start its sound (the installed app on
+  // Android), tried with a silent clip; elsewhere the display says so, and Play starts it.
+  // (Kept twice: Chrome on Android drops a tab's sessionStorage with the browser, and can take a
+  // minute to write localStorage to the disk; what's in IndexedDB is there at once. Leaving the
+  // usual way there's no time for IndexedDB, so localStorage has when that was. Every tab sees the
+  // note, so a tab that finds it asks first, and one with the radio on answers.)
+  (function cutOff() {
+    var KEY = "raadio.on-since", LEFT = "raadio.on-left", ASK = "raadio.on-asked", HERE = "raadio.on-here", mine = 0, other = false, at = 0;
+    function disk(fn) {
+      return new Promise(function (res) {
+        var r = window.indexedDB.open("raadio-on", 1);
+        r.onupgradeneeded = function () { r.result.createObjectStore("on"); };
+        r.onerror = function () { res(0); };
+        r.onsuccess = function () {
+          var d = r.result, t = d.transaction("on", "readwrite"), q = fn(t.objectStore("on"));
+          t.oncomplete = t.onerror = t.onabort = function () { d.close(); res(Number(q.result) || 0); };
+        };
+      }).catch(function () { return 0; });
+    }
+    function forget() { store.del(KEY); disk(function (o) { return o.delete("since"); }); }
+    function note(on) {
+      var now = Date.now();
+      if (on && now - mine < 30000) return;
+      if (on) { store.set(KEY, now); disk(function (o) { return o.put(now, "since"); }); } else if (mine) forget();
+      mine = on ? now : 0;
+    }
+    function keep() { note(engine.isOn() && state !== "paused"); }
+    var found = Number(store.get(KEY, 0)) || 0, left = Number(store.get(LEFT, 0)) || 0;
+    engine.on("state", keep);
+    setInterval(function () { if (engine.isOn()) keep(); }, 60000);
+    window.addEventListener("pagehide", function () { if (mine) store.set(LEFT, Date.now()); note(false); });
+    window.addEventListener("pageshow", function (e) { if (e.persisted) keep(); });
+    window.addEventListener("storage", function (e) {
+      if (e.key === ASK && e.newValue && engine.isOn()) { store.set(HERE, Date.now()); keep(); }
+      if (e.key === HERE) other = true;
+    });
+    function free() { return !other && !engine.isOn(); }
+    function back() {
+      if (document.hidden) { document.addEventListener("visibilitychange", back, { once: true }); return; }
+      store.set(ASK, Date.now());
+      setTimeout(carryOn, 1000);
+    }
+    function carryOn() {
+      if (!free()) return;
+      forget();
+      if (Date.now() - at > 1800000) return;
+      log.add("warn", "The device closed the page with the music on (short of memory, most likely)");
+      if (!navigator.onLine) return;
+      setStatus("Cut off — press play");
+      var a = new Audio(engine.silence());
+      Promise.resolve(a.play()).then(function () { a.pause(); if (free()) engine.play(); }).catch(function () { /* (it wants a tap) */ });
+    }
+    onPageLoad(function () {
+      disk(function (o) { return o.get("since"); }).then(function (d) { at = Math.max(found, d); if (at > left) back(); });
+    });
+  })();
   (function () { var was = hosts.current(); hosts.pick().then(function (h) { if (h !== was) engine.moved(); }); })();
   perf.refine();
   /* ---------------- Flamingo artwork ----------------
