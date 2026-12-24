@@ -5,6 +5,9 @@
   var voteTimer = 0;
   var nowPlaying = { poll: function () {} };
   var skipping = 0;                      // a skip we caused, until the new song's start is known
+  // (while our skip is still running up to its moment: the new song's name waits for it, see whenHeard)
+  var landing = null;
+  function landed() { var l = landing; landing = null; if (l) l.forEach(function (fn) { fn(); }); }
   var landedEarly = 0;                   // ...or landed already, on the moment the vote's reply gave
   var voteState = { votes: 0, needed: 2 };   // from the last now-playing
   var nextUp = null;                         // the song lined up next, once the server has it
@@ -108,7 +111,8 @@
           var landsAt = typeof data.lands_at === "number" && data.lands_at > 0 ? data.lands_at : 0;
           if (landsAt) {
             skipping = 0; landedEarly = Date.now();
-            engine.rush(engine.toDevice(landsAt), function () { skipFx.land(); });
+            landing = [];
+            engine.rush(engine.toDevice(landsAt), function () { landed(); skipFx.land(); });
             [0, 2500, 4500].forEach(function (ms) { setTimeout(function () { nowPlaying.poll(); }, ms); });
           } else {
             // (an older server: ask for the new song's exact start time straight away, and a few more times)

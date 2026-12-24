@@ -1,4 +1,7 @@
 
+  // (the page's "load", or at once when it has gone already)
+  function onPageLoad(fn) { if (document.readyState === "complete") setTimeout(fn, 0); else window.addEventListener("load", fn); }
+
   /* ---------------- Config ---------------- */
   var CONFIG = {
     // A pretend login for trying the studio: any name and password work, they never leave the

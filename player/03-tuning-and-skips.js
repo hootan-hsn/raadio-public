@@ -279,6 +279,8 @@
     // the music stops reaching us for a moment (slow or dropped connection): tune around
     // instead of going silent, and land back on it when it flows again
     engine.on("stall", function () { start(0.9); });
+    // a stream starting silent until it's in step (see runIn, stepIn): tune meanwhile
+    engine.on("settling", function () { start(0.9); });
     engine.on("flow", function () { if (!mergeTimer) merge(900); });
     engine.on("state", function (st) {
       if (st === "connecting") start();
@@ -292,6 +294,12 @@
       else if (!document.hidden && ctx && on && ctx.state !== "running") { try { var r = ctx.resume(); if (r && r.catch) r.catch(function () {}); } catch (e) { /* ignore */ } }
     });
     return { start: start, stop: stop, skip: skip,
+      // how long this device takes to get sound out of its speaker (Bluetooth: a quarter of a
+      // second or so), when the browser says; 0 when it doesn't
+      outputLatency: function () {
+        var l = ctx && typeof ctx.outputLatency === "number" ? ctx.outputLatency : 0;
+        return l > 0 && l < 0.5 ? l : 0;
+      },
              // which song is playing and which comes next (from /now-playing), to tune to
              songs: function (now, next) { songNow = now || null; songNext = next || null; },
              quiet: function (on) { quiet = !!on; if (on) { clearTimeout(mergeTimer); mergeTimer = 0; stop(); } } };
@@ -363,8 +371,10 @@
     }
     function end(ms) {
       if (!active) return;
-      active = false;
       clearTimeout(guard);
+      // (Firefox gets to the new song a moment after the rest: the tuning sound lasts till then)
+      if (engine.isRunning()) { guard = setTimeout(function () { end(ms); }, 50); return; }
+      active = false;
       engine.skipDuck(false);
       stopBed(ms);
     }
