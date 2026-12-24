@@ -742,8 +742,8 @@ class Tiers:
             plays = rank.fade(row["plays_w"] or 0.0, row["score_at"], now)
             net, until, hold = rank.set_by_hand(k, plays, now)
             c.execute("UPDATE track_stats SET rank = ?, star_until = ?, skip_score = ?, plays_w = ?, score_at = ?, "
-                      "hold_until = ?, is_blacklisted = ?, tier = ? WHERE telegram_msg_id = ?",
-                      (k, until, net, plays, now, hold, 1 if k == rank.BLOCKED else 0, old, track_id))
+                      "hold_until = ?, is_blacklisted = ?, tier = ?, hand_at = ? WHERE telegram_msg_id = ?",
+                      (k, until, net, plays, now, hold, 1 if k == rank.BLOCKED else 0, old, now, track_id))
         print(f"Curator {curator}: track {track_id} -> tier {rank.NAMES[k]}")
         if self.on_change:
             self.on_change()

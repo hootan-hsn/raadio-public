@@ -11,6 +11,11 @@
      through, the chord or voice they carry, the crackle) is drawn from that song's own
      number, so tuning in to a song always sounds the same, and different from any other.
      All made live with Web Audio (no sound files to download). */
+  // Safari (iOS 17 and later): tell the phone this page plays music, like a music app, so
+  // the tuning sound (Web Audio) keeps playing with the screen locked or the ring switch off
+  // instead of being cut. Other browsers don't have it and already carry on.
+  try { if (navigator.audioSession) navigator.audioSession.type = "playback"; } catch (e) { /* ignore */ }
+
   var tuning = (function () {
     var AC = window.AudioContext || window.webkitAudioContext;
     var ctx = null, out = null, nodes = null, on = false;
@@ -62,6 +67,8 @@
       if (!AC) return null;
       if (!ctx) {
         try { ctx = new AC(); } catch (e) { AC = null; return null; }
+        // (Safari: a call, another app or another tab took the sound; see taken)
+        ctx.addEventListener("statechange", function () { if (ctx.state === "interrupted") engine.taken(); });
         // a small, slightly overdriven radio speaker, then a limiter so nothing clips
         var drive = ctx.createWaveShaper(); drive.curve = shaper(1.6); drive.oversample = "2x";
         var speakerLo = ctx.createBiquadFilter(); speakerLo.type = "highpass"; speakerLo.frequency.value = 200;
@@ -74,7 +81,8 @@
         var trim = ctx.createGain(); trim.gain.value = 0.2;    // well under the music (noise sounds louder than it measures)
         limit.connect(trim); trim.connect(ctx.destination);
       }
-      if (ctx.state === "suspended") { try { ctx.resume(); } catch (e) { /* ignore */ } }
+      // (Safari says "interrupted" after a lock or a call; resume either way)
+      if (ctx.state === "suspended" || ctx.state === "interrupted") { try { ctx.resume(); } catch (e) { /* ignore */ } }
       return ctx;
     }
     function shaper(k) {
@@ -240,13 +248,23 @@
       clearTimeout(mergeTimer); mergeTimer = 0;
       engine.setSoft(false);
       engine.mute(false);
-      if (!ctx || !nodes) { on = false; return; }
+      if (!ctx || !nodes) { on = false; rest(); return; }
       var t = ctx.currentTime;
       setNow(out.gain, out.gain.value, t);
       out.gain.linearRampToValueAtTime(0, t + 0.12);
       on = false;
       clearTimeout(offTimer);
-      offTimer = setTimeout(teardown, 300);
+      offTimer = setTimeout(function () { teardown(); rest(); }, 300);
+    }
+    // Android, the radio off (stopped or paused): the sound is put to sleep once it has
+    // faded. Left running silent, Chrome kept it streaming to Bluetooth headphones for ~30 s,
+    // and headphones that go by that sent the next press as "pause" (see sfx's rest). It's
+    // woken by the next tuning (context).
+    var ANDROID = (function () { try { return /Android/.test(navigator.userAgent); } catch (e) { return false; } })();
+    function rest() {
+      if (!ANDROID || !ctx || on || nodes || ctx.state !== "running") return;
+      if (engine.isOn() && !engine.isHeld()) return;
+      try { var p = ctx.suspend(); if (p && p.catch) p.catch(function () {}); } catch (e) { /* ignore */ }
     }
     // a skip went through: tune away from the old song right now, and land on the next one
     // the moment it reaches this speaker (in `sec` seconds)
@@ -269,6 +287,9 @@
     });
     document.addEventListener("visibilitychange", function () {
       if (document.hidden && ctx && !on && !nodes) { try { ctx.suspend(); } catch (e) { /* ignore */ } }
+      // back on screen while it's tuning: the phone may have stopped the sound under it (a
+      // call, another app), and it stays "interrupted" until asked again
+      else if (!document.hidden && ctx && on && ctx.state !== "running") { try { var r = ctx.resume(); if (r && r.catch) r.catch(function () {}); } catch (e) { /* ignore */ } }
     });
     return { start: start, stop: stop, skip: skip,
              // which song is playing and which comes next (from /now-playing), to tune to

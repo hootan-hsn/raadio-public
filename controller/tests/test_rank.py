@@ -175,3 +175,9 @@ def test_blocked_stays_blocked_whatever_listeners_do():
     assert s["rank"] == rank.BLOCKED
     s = rank.step(s, rank.LIKE, likers=9, now=T0 + 400 * DAY)       # (and a year on)
     assert s["rank"] == rank.BLOCKED
+
+
+def test_studio_tier_holds_against_stars():
+    assert rank.hand_wins(T0, T0 + DAY)
+    assert not rank.hand_wins(T0, T0 + rank.STAR_DAYS * DAY + 1)
+    assert not rank.hand_wins(None, T0)

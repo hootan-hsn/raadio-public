@@ -47,7 +47,9 @@ main() {
   echo "==> Building and starting containers"
   # Only containers whose image changed are restarted. A web-only change
   # doesn't interrupt the stream.
-  docker compose up -d --build --remove-orphans
+  # (without Docker's build record: it has the time in it, so an unchanged image got a new ID on
+  # every build, and the station was restarted by web-only deploys too)
+  BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker compose up -d --build --remove-orphans
 
   echo "==> Updating the website in ${web_root}"
   rsync -a --delete "${repo}/web/" "${web_root}/"

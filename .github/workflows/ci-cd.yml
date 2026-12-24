@@ -27,6 +27,12 @@ jobs:
           python -m py_compile controller/*.py
           ruff check --select E9,F controller/
 
+      - name: Tests
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg; }
+          pip install --quiet -r controller/requirements.txt pytest httpx2
+          python -m pytest -q -rs controller/tests
+
       - name: Web player (built from its parts, JavaScript syntax, manifest)
         run: |
           python tools/build-player.py --check

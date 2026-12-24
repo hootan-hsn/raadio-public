@@ -2,7 +2,7 @@
 #   .venv/bin/pip freeze > controller/requirements.txt
 annotated-doc==0.0.5
 annotated-types==0.7.0
-anyio==4.12.1
+anyio==4.16.0
 click==8.1.8
 fastapi==0.165.2
 h11==0.16.0

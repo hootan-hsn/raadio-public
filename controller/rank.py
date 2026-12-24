@@ -99,6 +99,12 @@ def set_by_hand(tier, plays, now=None):
             None if tier == BLOCKED else now + HAND_HOLD_DAYS * DAY)
 
 
+def hand_wins(hand_at, now=None):
+    """A tier set in the studio in the last STAR_DAYS: pinning, a new post or likes don't
+    make the song a star over it (they used to, minutes later)."""
+    return bool(hand_at) and (now or time.time()) - hand_at < STAR_DAYS * DAY
+
+
 def step(s, add=0.0, played=False, voters=0, now=None, likers=0):
     """A song's state after one event. s: dict with rank, net, plays, at, star_until,
     hold_until. add: what the event adds to net (DISLIKE, LIKE or FINISH, times its weight);
@@ -173,6 +179,8 @@ def ensure_columns(conn, now=None):
             conn.execute("UPDATE track_stats SET plays_w = ?, skip_score = ?, score_at = ? WHERE telegram_msg_id = ?",
                          (plays, rebase(r if r in ENTRY else 0, plays), now, mid))
         moved = moved or len(rows)
+    if "hand_at" not in {r[1] for r in conn.execute("PRAGMA table_info(track_stats)")}:
+        conn.execute("ALTER TABLE track_stats ADD COLUMN hand_at REAL")   # (last set in the studio)
     conn.execute("""CREATE TABLE IF NOT EXISTS song_votes (
         telegram_msg_id INTEGER NOT NULL, voter TEXT NOT NULL, day INTEGER NOT NULL, kind TEXT NOT NULL,
         PRIMARY KEY (telegram_msg_id, voter, day, kind))""")
