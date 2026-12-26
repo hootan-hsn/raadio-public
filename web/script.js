@@ -1163,13 +1163,6 @@
       connect("stutter");
     }
     var MSE_NEED = 1.5;              // seconds in hand a skip lands with (Safari plays on with less)
-    // When the connection breaks (a tunnel, a lift, a phone between masts) the music plays on
-    // from what's in hand while the feed quietly connects again. Icecast hands every new
-    // listener its burst (~28 s of Opus, deploy/icecast), and passes the encoder's Ogg pages
-    // through untouched, numbered: so the new connection's pages after the last one that
-    // arrived carry on exactly where it broke off, with nothing lost or played twice. Only
-    // when the break outlasted the burst (or the station restarted: a new stream) does it give
-    // up, and the watchdog reconnects as before.
     // Old audio out of a fed stream: all but the last `keep` seconds before the playhead, once that's
     // more than `least` seconds of it. (Safari can leave a scrap at the very start, 0.2 s. Going by
     // where the buffer starts, that was old audio for ever: it was taken out again and again, up to
@@ -1182,6 +1175,13 @@
       sb.remove(0, to);
       return true;
     }
+    // When the connection breaks (a tunnel, a lift, a phone between masts) the music plays on
+    // from what's in hand while the feed quietly connects again. Icecast hands every new
+    // listener its burst (~28 s of Opus, deploy/icecast), and passes the encoder's Ogg pages
+    // through untouched, numbered: so the new connection's pages after the last one that
+    // arrived carry on exactly where it broke off, with nothing lost or played twice. Only
+    // when the break outlasted the burst (or the station restarted: a new stream) does it give
+    // up, and the watchdog reconnects as before.
     var RESUME_QUIET_MS = 8000;      // nothing arriving for this long: the connection is dead (each new one costs a burst)
     function feed(el, url) {
       var ms = new MediaSource(), ctrl = null, q = [], sb = null, head = new Uint8Array(0);
