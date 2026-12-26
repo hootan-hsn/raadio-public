@@ -1170,6 +1170,18 @@
     // arrived carry on exactly where it broke off, with nothing lost or played twice. Only
     // when the break outlasted the burst (or the station restarted: a new stream) does it give
     // up, and the watchdog reconnects as before.
+    // Old audio out of a fed stream: all but the last `keep` seconds before the playhead, once that's
+    // more than `least` seconds of it. (Safari can leave a scrap at the very start, 0.2 s. Going by
+    // where the buffer starts, that was old audio for ever: it was taken out again and again, up to
+    // thousands of times a second, and nothing new went in. The music ran dry ~25 s later and the
+    // stream started over: Safari on a Mac, 25 December 2026. So what was taken out is remembered.)
+    function oldOut(el, sb, f, keep, least) {
+      var b = el.buffered, to = el.currentTime - keep;
+      if (!b.length || to - Math.max(b.start(0), f.out || 0) <= least) return false;
+      f.out = to;
+      sb.remove(0, to);
+      return true;
+    }
     var RESUME_QUIET_MS = 8000;      // nothing arriving for this long: the connection is dead (each new one costs a burst)
     function feed(el, url) {
       var ms = new MediaSource(), ctrl = null, q = [], sb = null, head = new Uint8Array(0);
@@ -1196,13 +1208,10 @@
             started = true;
             el.currentTime = el._ct0 = b.start(0);
           }
-          if (b.length && el.currentTime - b.start(0) > 60) { sb.remove(b.start(0), el.currentTime - 30); return; }   // (old audio out)
+          if (oldOut(el, sb, f, 30, 30)) return;
           if (q.length) { sb.appendBuffer(q[0]); q.shift(); }
         } catch (e) {
-          if (e && e.name === "QuotaExceededError" && b.length && el.currentTime - b.start(0) > 10) {
-            try { sb.remove(b.start(0), el.currentTime - 5); } catch (x) { broke(); }
-            return;
-          }
+          try { if (e && e.name === "QuotaExceededError" && oldOut(el, sb, f, 5, 5)) return; } catch (x) { /* broke */ }
           broke();
         }
       }
